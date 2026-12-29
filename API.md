@@ -760,7 +760,7 @@ A C64 that keeps running, with both CIAs, interrupts, bad lines and `$01` bankin
       chargen: ?*const [0x1000]u8 = null,
   }
   ```
-  ROM images of your own. Without them, there is RAM instead of BASIC and the characters, and a stand-in for the KERNAL: the interrupt vectors, saving the registers, the jumps through `$0314`, `$0316` and `$0318`, a default handler that also acknowledges the raster interrupt, the exits `$EA31`, `$EA34`, `$EA61`, `$EA7B`, `$EA7E`, `$EA81` and `$FEBC`, and the jiffy clock. Every other routine returns immediately; `GETIN` and `STOP` say that no key is pressed.
+  ROM images of your own. Without them, there is RAM instead of BASIC and the characters, and a stand-in for the KERNAL: the interrupt vectors, saving the registers, the jumps through `$0314`, `$0316` and `$0318`, a default handler that also acknowledges the raster interrupt, the exits `$EA31`, `$EA34`, `$EA61`, `$EA7B`, `$EA7E`, `$EA81` and `$FEBC`, and the jiffy clock. `GETIN` and `STOP` say that no key is pressed, and the delay of a millisecond at `$EEB3` takes its time. Every other routine returns immediately, so a program that uses the screen routines runs a little faster than with the original.
 
   ```zig
   SidHooks = struct {

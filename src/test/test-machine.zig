@@ -496,6 +496,20 @@ test "calls to other KERNAL routines return" {
     try testing.expectEqualSlices(u8, &.{0}, s.values(&buf));
 }
 
+test "the KERNAL's delay takes a millisecond" {
+    const s = try Setup.init(.pal);
+    defer s.deinit();
+    var c = Code{};
+    c.set(0xD011, 0x0B);
+    // LDX #$42, STA $D400, JSR $EEB3, STX $D401
+    c.add(&.{ 0x78, 0xA2, 0x42, 0x8D, 0, 0xD4, 0x20, 0xB3, 0xEE, 0x8E, 1, 0xD4 });
+    c.stay();
+    _ = s.run(c.bytes(), 1500);
+    const w = s.writes.items;
+    try testing.expectEqual(@as(u64, 6 + 931 + 4), w[1].cycle - w[0].cycle);
+    try testing.expectEqual(@as(u8, 0x42), w[1].value);
+}
+
 test "a ROM of your own" {
     const s = try Setup.init(.pal);
     defer s.deinit();
