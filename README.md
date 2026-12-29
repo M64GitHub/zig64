@@ -1,7 +1,7 @@
 # Commodore 64 MOS 6510 Emulator Core
 
 ![Tests](https://github.com/M64GitHub/zig64/actions/workflows/test.yml/badge.svg)
-![Version](https://img.shields.io/badge/version-0.9.0-007bff?style=flat)
+![Version](https://img.shields.io/badge/version-0.9.1-007bff?style=flat)
 ![Status](https://img.shields.io/badge/status-active-00cc00?style=flat)
 ![License](https://img.shields.io/badge/license-MIT-brightgreen?style=flat)
 ![Zig](https://img.shields.io/badge/Zig-0.15.2-orange?style=flat)
@@ -491,7 +491,7 @@ The scripts in [tools/vice](tools/vice/README.md) run random programs, single in
 ## Using zig64 In Your Project
 To add `zig64` as a dependency, use:
 ```sh
-zig fetch --save https://github.com/M64GitHub/zig64/archive/refs/tags/v0.9.0.tar.gz
+zig fetch --save https://github.com/M64GitHub/zig64/archive/refs/tags/v0.9.1.tar.gz
 ```
 
 In your `build.zig`, add the module as follows:
