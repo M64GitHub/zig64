@@ -128,9 +128,22 @@ The core component executing 6510 instructions, driving the virtual C64 system.
   sid: *Sid,                 // Pointer to the SID / registers
   vic: *Vic,                 // Pointer to the VIC timing component
   dbg_enabled: bool,         // Enables debug logging for CPU execution
+  rti_exited: bool,          // True if a run ended at the KERNAL's interrupt exit ($EA31, $EA81); cleared by call()
+  exit_reason: ExitReason,   // Why the last runStep() returned 0
   ```
   
 - **Types**:
+  ```zig
+  ExitReason = enum {
+      none, // It did not return 0: the program goes on
+      rts,  // RTS with nothing left on the stack
+      rti,  // Jumped to the end of the KERNAL's interrupt routine ($EA31, $EA81)
+      brk,  // BRK: the PC is at the handler from $FFFE
+      jam,  // A JAM opcode ($02, $12, ...): the PC stays on it, and every further runStep() returns 0
+  }
+  ```
+  Tells how a program ended. Set by every `runStep()`, so it is also valid after `run()`, `call()`, `callWithLimit()` and `callSidTrace()`.
+
   ```zig
   CpuFlags = struct {
       c: u1,      // Carry flag
@@ -274,13 +287,15 @@ The core component executing 6510 instructions, driving the virtual C64 system.
       cpu: *Cpu
   ) u8
   ```
-  Executes one CPU instruction, returning the number of cycles taken. The main execution function.
+  Executes one CPU instruction, returning the number of cycles taken, or 0 when the program ends (`exit_reason` tells why). The main execution function.  
+  All 256 opcodes are supported, the undocumented ones included. The unstable ones do what they do in VICE: `ANE` and `LXA` use the constants `$EF` and `$EE`, and `SHA`, `SHX`, `SHY` and `TAS` always store the register AND the high byte of the address + 1.
   - **Example**:
     ```zig
     cpu.dbg_enabled = true;
     while (cpu.runStep() != 0) {
         cpu.printTrace(); // Logs each step’s instruction and state
     }
+    if (cpu.exit_reason == .jam) std.debug.print("crashed at {X:0>4}\n", .{cpu.pc});
     ```
     Runs the CPU step-by-step, printing a trace of each instruction executed.
 
@@ -822,7 +837,7 @@ The assembly metadata decoder and disassembler, providing detailed instruction a
       bytes: []u8
   ) Instruction
   ```
-  Decodes a byte slice into an `Instruction` struct with metadata.
+  Decodes a byte slice into an `Instruction` struct with metadata. Undocumented instructions are decoded, too (e.g., `Asm.lax_zp`, `Asm.nop_absx_1c`; all of them are in `Asm.undocumented_instructions`).
   - **Example**:
     ```zig
     const bytes = [_]u8{ 0x8D, 0x00, 0xD4 }; // STA $D400

@@ -1140,8 +1140,19 @@ pub fn decodeInstruction(bytes: []u8) Instruction {
         inx.opcode => inx,
         iny.opcode => iny,
 
-        // Unknown opcode
-        else => dummy,
+        // Undocumented instructions
+        else => {
+            for (undocumented_instructions) |undoc| {
+                if (undoc.opcode != opcode) continue;
+                var insn = undoc;
+                if (insn.operand2) |*op| {
+                    op.len = getInstructionSize(insn) - 1;
+                    @memcpy(op.bytes[0..op.len], bytes[1..][0..op.len]);
+                }
+                return insn;
+            }
+            unreachable; // all 256 opcodes are defined
+        },
     };
 }
 
@@ -3600,4 +3611,208 @@ pub const iny = Instruction{
         .access = AccessType.read_write,
     },
     .operand2 = null,
+};
+
+// undocumented instructions: operand1 is the register, operand2 the memory or the constant
+fn undocumented(
+    opcode: u8,
+    mnemonic: []const u8,
+    addr_mode: AddrMode,
+    group: Group,
+    reg: u8,
+    access: u2,
+) Instruction {
+    const implied = Operand{
+        .id = OperandId.none,
+        .type = .none,
+        .size = .none,
+        .access = AccessType.none,
+    };
+    const index: u8 = switch (addr_mode) {
+        .zero_page_x, .absolute_x, .indexed_indirect_x => OperandId.x,
+        .zero_page_y, .absolute_y, .indirect_indexed_y => OperandId.y,
+        else => OperandId.none,
+    };
+    return .{
+        .opcode = opcode,
+        .mnemonic = mnemonic,
+        .addr_mode = addr_mode,
+        .group = group,
+        .operand1 = if (reg == OperandId.none) implied else .{
+            .id = reg,
+            .type = .register,
+            .size = .byte,
+            // a store reads the register, everything else changes it
+            .access = if (access == AccessType.write) AccessType.read else AccessType.read_write,
+        },
+        .operand2 = switch (addr_mode) {
+            .implied => null,
+            .immediate => .{
+                .id = OperandId.constant,
+                .type = .immediate,
+                .size = .byte,
+                .access = AccessType.read,
+            },
+            else => .{
+                .id = OperandId.memory | index,
+                .type = .memory,
+                .size = switch (addr_mode) {
+                    .absolute, .absolute_x, .absolute_y => .word,
+                    else => .byte,
+                },
+                .access = access,
+            },
+        },
+    };
+}
+
+// ASL memory, then ORA it
+pub const slo_zp = undocumented(0x07, "SLO", .zero_page, .shift, OperandId.a, AccessType.read_write);
+pub const slo_zpx = undocumented(0x17, "SLO", .zero_page_x, .shift, OperandId.a, AccessType.read_write);
+pub const slo_abs = undocumented(0x0F, "SLO", .absolute, .shift, OperandId.a, AccessType.read_write);
+pub const slo_absx = undocumented(0x1F, "SLO", .absolute_x, .shift, OperandId.a, AccessType.read_write);
+pub const slo_absy = undocumented(0x1B, "SLO", .absolute_y, .shift, OperandId.a, AccessType.read_write);
+pub const slo_indx = undocumented(0x03, "SLO", .indexed_indirect_x, .shift, OperandId.a, AccessType.read_write);
+pub const slo_indy = undocumented(0x13, "SLO", .indirect_indexed_y, .shift, OperandId.a, AccessType.read_write);
+
+// ROL memory, then AND it
+pub const rla_zp = undocumented(0x27, "RLA", .zero_page, .shift, OperandId.a, AccessType.read_write);
+pub const rla_zpx = undocumented(0x37, "RLA", .zero_page_x, .shift, OperandId.a, AccessType.read_write);
+pub const rla_abs = undocumented(0x2F, "RLA", .absolute, .shift, OperandId.a, AccessType.read_write);
+pub const rla_absx = undocumented(0x3F, "RLA", .absolute_x, .shift, OperandId.a, AccessType.read_write);
+pub const rla_absy = undocumented(0x3B, "RLA", .absolute_y, .shift, OperandId.a, AccessType.read_write);
+pub const rla_indx = undocumented(0x23, "RLA", .indexed_indirect_x, .shift, OperandId.a, AccessType.read_write);
+pub const rla_indy = undocumented(0x33, "RLA", .indirect_indexed_y, .shift, OperandId.a, AccessType.read_write);
+
+// LSR memory, then EOR it
+pub const sre_zp = undocumented(0x47, "SRE", .zero_page, .shift, OperandId.a, AccessType.read_write);
+pub const sre_zpx = undocumented(0x57, "SRE", .zero_page_x, .shift, OperandId.a, AccessType.read_write);
+pub const sre_abs = undocumented(0x4F, "SRE", .absolute, .shift, OperandId.a, AccessType.read_write);
+pub const sre_absx = undocumented(0x5F, "SRE", .absolute_x, .shift, OperandId.a, AccessType.read_write);
+pub const sre_absy = undocumented(0x5B, "SRE", .absolute_y, .shift, OperandId.a, AccessType.read_write);
+pub const sre_indx = undocumented(0x43, "SRE", .indexed_indirect_x, .shift, OperandId.a, AccessType.read_write);
+pub const sre_indy = undocumented(0x53, "SRE", .indirect_indexed_y, .shift, OperandId.a, AccessType.read_write);
+
+// ROR memory, then ADC it
+pub const rra_zp = undocumented(0x67, "RRA", .zero_page, .shift, OperandId.a, AccessType.read_write);
+pub const rra_zpx = undocumented(0x77, "RRA", .zero_page_x, .shift, OperandId.a, AccessType.read_write);
+pub const rra_abs = undocumented(0x6F, "RRA", .absolute, .shift, OperandId.a, AccessType.read_write);
+pub const rra_absx = undocumented(0x7F, "RRA", .absolute_x, .shift, OperandId.a, AccessType.read_write);
+pub const rra_absy = undocumented(0x7B, "RRA", .absolute_y, .shift, OperandId.a, AccessType.read_write);
+pub const rra_indx = undocumented(0x63, "RRA", .indexed_indirect_x, .shift, OperandId.a, AccessType.read_write);
+pub const rra_indy = undocumented(0x73, "RRA", .indirect_indexed_y, .shift, OperandId.a, AccessType.read_write);
+
+// DEC memory, then CMP it
+pub const dcp_zp = undocumented(0xC7, "DCP", .zero_page, .compare, OperandId.a, AccessType.read_write);
+pub const dcp_zpx = undocumented(0xD7, "DCP", .zero_page_x, .compare, OperandId.a, AccessType.read_write);
+pub const dcp_abs = undocumented(0xCF, "DCP", .absolute, .compare, OperandId.a, AccessType.read_write);
+pub const dcp_absx = undocumented(0xDF, "DCP", .absolute_x, .compare, OperandId.a, AccessType.read_write);
+pub const dcp_absy = undocumented(0xDB, "DCP", .absolute_y, .compare, OperandId.a, AccessType.read_write);
+pub const dcp_indx = undocumented(0xC3, "DCP", .indexed_indirect_x, .compare, OperandId.a, AccessType.read_write);
+pub const dcp_indy = undocumented(0xD3, "DCP", .indirect_indexed_y, .compare, OperandId.a, AccessType.read_write);
+
+// INC memory, then SBC it
+pub const isc_zp = undocumented(0xE7, "ISC", .zero_page, .math, OperandId.a, AccessType.read_write);
+pub const isc_zpx = undocumented(0xF7, "ISC", .zero_page_x, .math, OperandId.a, AccessType.read_write);
+pub const isc_abs = undocumented(0xEF, "ISC", .absolute, .math, OperandId.a, AccessType.read_write);
+pub const isc_absx = undocumented(0xFF, "ISC", .absolute_x, .math, OperandId.a, AccessType.read_write);
+pub const isc_absy = undocumented(0xFB, "ISC", .absolute_y, .math, OperandId.a, AccessType.read_write);
+pub const isc_indx = undocumented(0xE3, "ISC", .indexed_indirect_x, .math, OperandId.a, AccessType.read_write);
+pub const isc_indy = undocumented(0xF3, "ISC", .indirect_indexed_y, .math, OperandId.a, AccessType.read_write);
+
+// store A AND X
+pub const sax_zp = undocumented(0x87, "SAX", .zero_page, .load_store, OperandId.a | OperandId.x, AccessType.write);
+pub const sax_zpy = undocumented(0x97, "SAX", .zero_page_y, .load_store, OperandId.a | OperandId.x, AccessType.write);
+pub const sax_abs = undocumented(0x8F, "SAX", .absolute, .load_store, OperandId.a | OperandId.x, AccessType.write);
+pub const sax_indx = undocumented(0x83, "SAX", .indexed_indirect_x, .load_store, OperandId.a | OperandId.x, AccessType.write);
+
+// LDA and LDX
+pub const lax_zp = undocumented(0xA7, "LAX", .zero_page, .load_store, OperandId.a | OperandId.x, AccessType.read);
+pub const lax_zpy = undocumented(0xB7, "LAX", .zero_page_y, .load_store, OperandId.a | OperandId.x, AccessType.read);
+pub const lax_abs = undocumented(0xAF, "LAX", .absolute, .load_store, OperandId.a | OperandId.x, AccessType.read);
+pub const lax_absy = undocumented(0xBF, "LAX", .absolute_y, .load_store, OperandId.a | OperandId.x, AccessType.read);
+pub const lax_indx = undocumented(0xA3, "LAX", .indexed_indirect_x, .load_store, OperandId.a | OperandId.x, AccessType.read);
+pub const lax_indy = undocumented(0xB3, "LAX", .indirect_indexed_y, .load_store, OperandId.a | OperandId.x, AccessType.read);
+
+// AND #, then bit 7 to the carry
+pub const anc_imm = undocumented(0x0B, "ANC", .immediate, .logic, OperandId.a, AccessType.read);
+pub const anc_imm_2b = undocumented(0x2B, "ANC", .immediate, .logic, OperandId.a, AccessType.read);
+
+// AND #, then LSR A / ROR A
+pub const alr_imm = undocumented(0x4B, "ALR", .immediate, .logic, OperandId.a, AccessType.read);
+pub const arr_imm = undocumented(0x6B, "ARR", .immediate, .logic, OperandId.a, AccessType.read);
+
+// X = (A AND X) - #, without the carry
+pub const sbx_imm = undocumented(0xCB, "SBX", .immediate, .math, OperandId.a | OperandId.x, AccessType.read);
+
+// the same as $E9
+pub const sbc_imm_eb = undocumented(0xEB, "SBC", .immediate, .math, OperandId.a, AccessType.read);
+
+// unstable: the result depends on the chip and its temperature (ANE, LXA), or on the VIC (the stores)
+pub const ane_imm = undocumented(0x8B, "ANE", .immediate, .logic, OperandId.a | OperandId.x, AccessType.read);
+pub const lxa_imm = undocumented(0xAB, "LXA", .immediate, .load_store, OperandId.a | OperandId.x, AccessType.read);
+pub const sha_absy = undocumented(0x9F, "SHA", .absolute_y, .load_store, OperandId.a | OperandId.x, AccessType.write);
+pub const sha_indy = undocumented(0x93, "SHA", .indirect_indexed_y, .load_store, OperandId.a | OperandId.x, AccessType.write);
+pub const shx_absy = undocumented(0x9E, "SHX", .absolute_y, .load_store, OperandId.x, AccessType.write);
+pub const shy_absx = undocumented(0x9C, "SHY", .absolute_x, .load_store, OperandId.y, AccessType.write);
+pub const tas_absy = undocumented(0x9B, "TAS", .absolute_y, .load_store, OperandId.a | OperandId.x | OperandId.sp, AccessType.write);
+pub const las_absy = undocumented(0xBB, "LAS", .absolute_y, .load_store, OperandId.a | OperandId.x | OperandId.sp, AccessType.read);
+
+// no operation; those with an address read it
+pub const nop_1a = undocumented(0x1A, "NOP", .implied, .control, OperandId.none, AccessType.none);
+pub const nop_3a = undocumented(0x3A, "NOP", .implied, .control, OperandId.none, AccessType.none);
+pub const nop_5a = undocumented(0x5A, "NOP", .implied, .control, OperandId.none, AccessType.none);
+pub const nop_7a = undocumented(0x7A, "NOP", .implied, .control, OperandId.none, AccessType.none);
+pub const nop_da = undocumented(0xDA, "NOP", .implied, .control, OperandId.none, AccessType.none);
+pub const nop_fa = undocumented(0xFA, "NOP", .implied, .control, OperandId.none, AccessType.none);
+pub const nop_imm_80 = undocumented(0x80, "NOP", .immediate, .control, OperandId.none, AccessType.read);
+pub const nop_imm_82 = undocumented(0x82, "NOP", .immediate, .control, OperandId.none, AccessType.read);
+pub const nop_imm_89 = undocumented(0x89, "NOP", .immediate, .control, OperandId.none, AccessType.read);
+pub const nop_imm_c2 = undocumented(0xC2, "NOP", .immediate, .control, OperandId.none, AccessType.read);
+pub const nop_imm_e2 = undocumented(0xE2, "NOP", .immediate, .control, OperandId.none, AccessType.read);
+pub const nop_zp_04 = undocumented(0x04, "NOP", .zero_page, .control, OperandId.none, AccessType.read);
+pub const nop_zp_44 = undocumented(0x44, "NOP", .zero_page, .control, OperandId.none, AccessType.read);
+pub const nop_zp_64 = undocumented(0x64, "NOP", .zero_page, .control, OperandId.none, AccessType.read);
+pub const nop_zpx_14 = undocumented(0x14, "NOP", .zero_page_x, .control, OperandId.none, AccessType.read);
+pub const nop_zpx_34 = undocumented(0x34, "NOP", .zero_page_x, .control, OperandId.none, AccessType.read);
+pub const nop_zpx_54 = undocumented(0x54, "NOP", .zero_page_x, .control, OperandId.none, AccessType.read);
+pub const nop_zpx_74 = undocumented(0x74, "NOP", .zero_page_x, .control, OperandId.none, AccessType.read);
+pub const nop_zpx_d4 = undocumented(0xD4, "NOP", .zero_page_x, .control, OperandId.none, AccessType.read);
+pub const nop_zpx_f4 = undocumented(0xF4, "NOP", .zero_page_x, .control, OperandId.none, AccessType.read);
+pub const nop_abs_0c = undocumented(0x0C, "NOP", .absolute, .control, OperandId.none, AccessType.read);
+pub const nop_absx_1c = undocumented(0x1C, "NOP", .absolute_x, .control, OperandId.none, AccessType.read);
+pub const nop_absx_3c = undocumented(0x3C, "NOP", .absolute_x, .control, OperandId.none, AccessType.read);
+pub const nop_absx_5c = undocumented(0x5C, "NOP", .absolute_x, .control, OperandId.none, AccessType.read);
+pub const nop_absx_7c = undocumented(0x7C, "NOP", .absolute_x, .control, OperandId.none, AccessType.read);
+pub const nop_absx_dc = undocumented(0xDC, "NOP", .absolute_x, .control, OperandId.none, AccessType.read);
+pub const nop_absx_fc = undocumented(0xFC, "NOP", .absolute_x, .control, OperandId.none, AccessType.read);
+
+// stops the CPU until a reset
+pub const jam_02 = undocumented(0x02, "JAM", .implied, .control, OperandId.none, AccessType.none);
+pub const jam_12 = undocumented(0x12, "JAM", .implied, .control, OperandId.none, AccessType.none);
+pub const jam_22 = undocumented(0x22, "JAM", .implied, .control, OperandId.none, AccessType.none);
+pub const jam_32 = undocumented(0x32, "JAM", .implied, .control, OperandId.none, AccessType.none);
+pub const jam_42 = undocumented(0x42, "JAM", .implied, .control, OperandId.none, AccessType.none);
+pub const jam_52 = undocumented(0x52, "JAM", .implied, .control, OperandId.none, AccessType.none);
+pub const jam_62 = undocumented(0x62, "JAM", .implied, .control, OperandId.none, AccessType.none);
+pub const jam_72 = undocumented(0x72, "JAM", .implied, .control, OperandId.none, AccessType.none);
+pub const jam_92 = undocumented(0x92, "JAM", .implied, .control, OperandId.none, AccessType.none);
+pub const jam_b2 = undocumented(0xB2, "JAM", .implied, .control, OperandId.none, AccessType.none);
+pub const jam_d2 = undocumented(0xD2, "JAM", .implied, .control, OperandId.none, AccessType.none);
+pub const jam_f2 = undocumented(0xF2, "JAM", .implied, .control, OperandId.none, AccessType.none);
+
+/// All 105 of them.
+pub const undocumented_instructions = [_]Instruction{
+    slo_zp,      slo_zpx,     slo_abs,     slo_absx,   slo_absy,   slo_indx,   slo_indy,    rla_zp,      rla_zpx,
+    rla_abs,     rla_absx,    rla_absy,    rla_indx,   rla_indy,   sre_zp,     sre_zpx,     sre_abs,     sre_absx,
+    sre_absy,    sre_indx,    sre_indy,    rra_zp,     rra_zpx,    rra_abs,    rra_absx,    rra_absy,    rra_indx,
+    rra_indy,    dcp_zp,      dcp_zpx,     dcp_abs,    dcp_absx,   dcp_absy,   dcp_indx,    dcp_indy,    isc_zp,
+    isc_zpx,     isc_abs,     isc_absx,    isc_absy,   isc_indx,   isc_indy,   sax_zp,      sax_zpy,     sax_abs,
+    sax_indx,    lax_zp,      lax_zpy,     lax_abs,    lax_absy,   lax_indx,   lax_indy,    anc_imm,     anc_imm_2b,
+    alr_imm,     arr_imm,     sbx_imm,     sbc_imm_eb, ane_imm,    lxa_imm,    sha_absy,    sha_indy,    shx_absy,
+    shy_absx,    tas_absy,    las_absy,    nop_1a,     nop_3a,     nop_5a,     nop_7a,      nop_da,      nop_fa,
+    nop_imm_80,  nop_imm_82,  nop_imm_89,  nop_imm_c2, nop_imm_e2, nop_zp_04,  nop_zp_44,   nop_zp_64,   nop_zpx_14,
+    nop_zpx_34,  nop_zpx_54,  nop_zpx_74,  nop_zpx_d4, nop_zpx_f4, nop_abs_0c, nop_absx_1c, nop_absx_3c, nop_absx_5c,
+    nop_absx_7c, nop_absx_dc, nop_absx_fc, jam_02,     jam_12,     jam_22,     jam_32,      jam_42,      jam_52,
+    jam_62,      jam_72,      jam_92,      jam_b2,     jam_d2,     jam_f2,
 };

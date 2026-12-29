@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 const Cpu = @import("zig64").Cpu;
 const C64 = @import("zig64");
+const vice_cases = @import("vice-cases.zig").cases;
 
 const gpa = std.heap.page_allocator;
 
@@ -1942,28 +1943,28 @@ test "SID $A7E6 to $D418" {
     // Add more steps if $D418 write is here
 }
 
-// ---- cycles: every documented instruction against the 6510's timing, with and without a page crossing
+// ---- cycles: every instruction against the 6510's timing, with and without a page crossing
 
-/// Cycles of the 151 documented opcodes (0: not documented); an indexed read takes one more across a page, a branch
-/// one more when taken and another one across a page.
+/// Cycles of all opcodes (0: JAM, which never ends); an indexed read takes one more across a page, a branch one more
+/// when taken and another one across a page.
 const opcode_cycles = [256]u8{
     // 0  1  2  3  4  5  6  7  8  9  A  B  C  D  E  F
-    7, 6, 0, 0, 0, 3, 5, 0, 3, 2, 2, 0, 0, 4, 6, 0, // 0
-    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0, // 1
-    6, 6, 0, 0, 3, 3, 5, 0, 4, 2, 2, 0, 4, 4, 6, 0, // 2
-    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0, // 3
-    6, 6, 0, 0, 0, 3, 5, 0, 3, 2, 2, 0, 3, 4, 6, 0, // 4
-    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0, // 5
-    6, 6, 0, 0, 0, 3, 5, 0, 4, 2, 2, 0, 5, 4, 6, 0, // 6
-    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0, // 7
-    0, 6, 0, 0, 3, 3, 3, 0, 2, 0, 2, 0, 4, 4, 4, 0, // 8
-    2, 6, 0, 0, 4, 4, 4, 0, 2, 5, 2, 0, 0, 5, 0, 0, // 9
-    2, 6, 2, 0, 3, 3, 3, 0, 2, 2, 2, 0, 4, 4, 4, 0, // A
-    2, 5, 0, 0, 4, 4, 4, 0, 2, 4, 2, 0, 4, 4, 4, 0, // B
-    2, 6, 0, 0, 3, 3, 5, 0, 2, 2, 2, 0, 4, 4, 6, 0, // C
-    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0, // D
-    2, 6, 0, 0, 3, 3, 5, 0, 2, 2, 2, 0, 4, 4, 6, 0, // E
-    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0, // F
+    7, 6, 0, 8, 3, 3, 5, 5, 3, 2, 2, 2, 4, 4, 6, 6, // 0
+    2, 5, 0, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, // 1
+    6, 6, 0, 8, 3, 3, 5, 5, 4, 2, 2, 2, 4, 4, 6, 6, // 2
+    2, 5, 0, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, // 3
+    6, 6, 0, 8, 3, 3, 5, 5, 3, 2, 2, 2, 3, 4, 6, 6, // 4
+    2, 5, 0, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, // 5
+    6, 6, 0, 8, 3, 3, 5, 5, 4, 2, 2, 2, 5, 4, 6, 6, // 6
+    2, 5, 0, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, // 7
+    2, 6, 2, 6, 3, 3, 3, 3, 2, 2, 2, 2, 4, 4, 4, 4, // 8
+    2, 6, 0, 6, 4, 4, 4, 4, 2, 5, 2, 5, 5, 5, 5, 5, // 9
+    2, 6, 2, 6, 3, 3, 3, 3, 2, 2, 2, 2, 4, 4, 4, 4, // A
+    2, 5, 0, 5, 4, 4, 4, 4, 2, 4, 2, 4, 4, 4, 4, 4, // B
+    2, 6, 2, 8, 3, 3, 5, 5, 2, 2, 2, 2, 4, 4, 6, 6, // C
+    2, 5, 0, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, // D
+    2, 6, 2, 8, 3, 3, 5, 5, 2, 2, 2, 2, 4, 4, 6, 6, // E
+    2, 5, 0, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, // F
 };
 
 const CycleCase = struct { crossed: bool = false, taken: bool = false };
@@ -2000,8 +2001,8 @@ fn expectCycles(op: u8, case: CycleCase) !void {
     // the reads that take a cycle more across a page: (zp),Y; abs,Y; abs,X (not the stores and read-modify-writes)
     const indexed_read = switch (op & 0x1F) {
         0x11, 0x19, 0x1D => op & 0xE0 != 0x80,
-        0x1C, 0x1E => op == 0xBC or op == 0xBE,
-        else => false,
+        0x1C => op != 0x9C, // LDY and the NOPs, not SHY
+        else => op == 0xBE or op == 0xB3 or op == 0xBB or op == 0xBF, // LDX, LAX, LAS
     };
     var want: u32 = opcode_cycles[op];
     if (indexed_read and case.crossed) want += 1;
@@ -2015,7 +2016,7 @@ fn expectCycles(op: u8, case: CycleCase) !void {
     };
 }
 
-test "every documented instruction takes the 6510's cycles" {
+test "every instruction takes the 6510's cycles" {
     for (opcode_cycles, 0..) |n, op| {
         if (n == 0) continue;
         for ([_]bool{ false, true }) |crossed| {
@@ -2032,4 +2033,91 @@ test "looking into memory from outside takes no time" {
     _ = c64.cpu.readByte(0x2000);
     _ = c64.cpu.readWord(0x2000);
     try std.testing.expectEqual(before, c64.cpu.cycles_executed);
+}
+
+// ---- undocumented instructions
+
+test "undocumented instructions, ADC and SBC do what they do in VICE" {
+    const c64 = try C64.init(testing.allocator, C64.Vic.Model.pal, 0x1000);
+    defer c64.deinit(testing.allocator);
+    const cpu = &c64.cpu;
+    for (vice_cases) |case| {
+        errdefer std.debug.print("{any}\n", .{case});
+        cpu.pc = 0x1000;
+        cpu.writeMem(&case.code, 0x1000);
+        cpu.a, cpu.x, cpu.y, cpu.status, cpu.sp = case.in;
+        cpu.psToFlags();
+        if (case.ptr) |ptr| {
+            c64.mem.data[ptr[0]] = @truncate(ptr[1]);
+            c64.mem.data[ptr[0] + 1] = @truncate(ptr[1] >> 8);
+        }
+        if (case.mem) |mem| c64.mem.data[mem[0]] = mem[1];
+
+        _ = cpu.runStep();
+        const out = [5]u8{ cpu.a, cpu.x, cpu.y, cpu.status | 0x30, cpu.sp };
+        try testing.expectEqual(case.out, out);
+        if (case.mem) |mem| try testing.expectEqual(mem[2], c64.mem.data[mem[0]]);
+        const insn = C64.Asm.decodeInstruction(c64.mem.data[0x1000..0x1003]);
+        try testing.expectEqual(0x1000 + @as(u16, C64.Asm.getInstructionSize(insn)), cpu.pc);
+    }
+}
+
+test "every opcode can be disassembled" {
+    var buf: [32]u8 = undefined;
+    for (0..256) |op| {
+        var bytes = [_]u8{ @intCast(op), 0x34, 0x12 };
+        const insn = C64.Asm.decodeInstruction(&bytes);
+        try testing.expectEqual(op, insn.opcode);
+        try testing.expect(!std.mem.eql(u8, "???", insn.mnemonic));
+    }
+    for ([_]struct { u8, []const u8 }{
+        .{ 0x07, "SLO $34" },     .{ 0xFF, "ISC $1234,X" }, .{ 0xB3, "LAX ($34),Y" }, .{ 0x83, "SAX ($34,X)" },
+        .{ 0x97, "SAX $34,Y" },   .{ 0xCB, "SBX #$34" },    .{ 0x0C, "NOP $1234" },   .{ 0x80, "NOP #$34" },
+        .{ 0x9F, "SHA $1234,Y" }, .{ 0x1A, "NOP" },         .{ 0x02, "JAM" },         .{ 0x14, "NOP $34,X" },
+    }) |case| {
+        var bytes = [_]u8{ case[0], 0x34, 0x12 };
+        const insn = C64.Asm.decodeInstruction(&bytes);
+        try testing.expectEqualStrings(case[1], try C64.Asm.disassembleInstruction(&buf, 0x1000, insn));
+    }
+}
+
+// ---- why a run ended
+
+test "exit_reason tells why a run ended" {
+    const c64 = try C64.init(testing.allocator, C64.Vic.Model.pal, 0x1000);
+    defer c64.deinit(testing.allocator);
+    const cpu = &c64.cpu;
+
+    cpu.writeMem(&.{ 0xEA, 0x60 }, 0x1000); // NOP, RTS
+    try testing.expect(c64.callWithLimit(0x1000, 1000));
+    try testing.expectEqual(.rts, cpu.exit_reason);
+
+    cpu.writeMem(&.{ 0x4C, 0x31, 0xEA }, 0x1000); // JMP $EA31
+    try testing.expect(c64.callWithLimit(0x1000, 1000));
+    try testing.expectEqual(.rti, cpu.exit_reason);
+    try testing.expect(cpu.rti_exited);
+
+    cpu.writeMem(&.{0x00}, 0x1000); // BRK
+    try testing.expect(c64.callWithLimit(0x1000, 1000));
+    try testing.expectEqual(.brk, cpu.exit_reason);
+    try testing.expectEqual(@as(u8, 7), cpu.cycles_last_step);
+
+    cpu.writeMem(&.{ 0x4C, 0x00, 0x10 }, 0x1000); // JMP $1000: the limit ends this one, not the program
+    try testing.expect(!c64.callWithLimit(0x1000, 1000));
+    try testing.expectEqual(.none, cpu.exit_reason);
+}
+
+test "a JAM opcode stops the CPU for good" {
+    const c64 = try C64.init(testing.allocator, C64.Vic.Model.pal, 0x1000);
+    defer c64.deinit(testing.allocator);
+    for (opcode_cycles, 0..) |n, op| {
+        if (n != 0) continue;
+        c64.cpu.writeMem(&.{ 0xEA, @intCast(op) }, 0x1000); // NOP, JAM
+        try testing.expect(c64.callWithLimit(0x1000, 1000));
+        for (0..3) |_| {
+            try testing.expectEqual(.jam, c64.cpu.exit_reason);
+            try testing.expectEqual(@as(u16, 0x1001), c64.cpu.pc);
+            try testing.expectEqual(@as(u8, 0), c64.cpu.runStep());
+        }
+    }
 }

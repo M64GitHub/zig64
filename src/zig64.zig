@@ -45,7 +45,8 @@ pub fn call(c64: *C64, address: u16) void {
 
 /// Call a subroutine with a cycle limit.
 /// max_cycles=0 means unlimited.
-/// Returns true if routine completed,
+/// Returns true if routine completed
+/// (cpu.exit_reason tells how),
 /// false if cycle limit was exceeded.
 pub fn callWithLimit(
     c64: *C64,

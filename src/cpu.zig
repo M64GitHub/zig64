@@ -22,6 +22,16 @@ sid: *Sid,
 vic: *Vic,
 dbg_enabled: bool,
 rti_exited: bool,
+exit_reason: ExitReason,
+
+/// Why the last `runStep()` returned 0.
+pub const ExitReason = enum {
+    none, // it did not: the program goes on
+    rts, // RTS with nothing left on the stack
+    rti, // jumped to the end of the KERNAL's interrupt routine ($EA31, $EA81)
+    brk, // BRK: the PC is at the handler from $FFFE
+    jam, // a JAM opcode: the PC stays on it, only a reset gets a real 6510 out of this
+};
 
 pub const CpuFlags = struct {
     c: u1,
@@ -71,6 +81,7 @@ pub fn init(mem: *Ram64k, sid: *Sid, vic: *Vic, pc_start: u16) Cpu {
         .vic = vic,
         .dbg_enabled = false,
         .rti_exited = false,
+        .exit_reason = .none,
     };
 }
 
@@ -97,6 +108,7 @@ fn doReset(cpu: *Cpu) void {
     cpu.cycles_last_step = 0;
     cpu.opcode_last = 0x00;
     cpu.rti_exited = false;
+    cpu.exit_reason = .none;
 }
 
 // Reset Cpu and clear memory
@@ -605,7 +617,125 @@ fn cmpReg(cpu: *Cpu, op: u8, reg_val: u8) void {
     cpu.flagsToPS();
 }
 
+// -- undocumented instructions
+
+// (`asl()`, `rol()`, `lsr()` and `ror()` count the cycle between the read and the write)
+
+fn slo(cpu: *Cpu, addr: u16) void {
+    const val = cpu.asl(cpu.loadByte(addr));
+    cpu.writeByte(val, addr);
+    cpu.a |= val;
+    cpu.updateFlags(cpu.a);
+}
+
+fn rla(cpu: *Cpu, addr: u16) void {
+    const val = cpu.rol(cpu.loadByte(addr));
+    cpu.writeByte(val, addr);
+    cpu.a &= val;
+    cpu.updateFlags(cpu.a);
+}
+
+fn sre(cpu: *Cpu, addr: u16) void {
+    const val = cpu.lsr(cpu.loadByte(addr));
+    cpu.writeByte(val, addr);
+    cpu.a ^= val;
+    cpu.updateFlags(cpu.a);
+}
+
+fn rra(cpu: *Cpu, addr: u16) void {
+    const val = cpu.ror(cpu.loadByte(addr));
+    cpu.writeByte(val, addr);
+    cpu.adc(val); // with the carry from the ROR
+}
+
+fn dcp(cpu: *Cpu, addr: u16) void {
+    const val = cpu.loadByte(addr) -% 1;
+    cpu.cycles_executed +%= 1;
+    cpu.writeByte(val, addr);
+    cpu.cmpReg(val, cpu.a);
+}
+
+fn isc(cpu: *Cpu, addr: u16) void {
+    const val = cpu.loadByte(addr) +% 1;
+    cpu.cycles_executed +%= 1;
+    cpu.writeByte(val, addr);
+    cpu.sbc(val);
+}
+
+fn lax(cpu: *Cpu, addr: u16) void {
+    cpu.loadReg(addr, &cpu.a);
+    cpu.x = cpu.a;
+}
+
+fn anc(cpu: *Cpu, op: u8) void {
+    cpu.a &= op;
+    cpu.flags.c = @intFromBool(cpu.a & 0x80 != 0);
+    cpu.updateFlags(cpu.a);
+}
+
+fn alr(cpu: *Cpu, op: u8) void {
+    cpu.flags.c = @truncate(cpu.a & op);
+    cpu.a = (cpu.a & op) >> 1;
+    cpu.updateFlags(cpu.a);
+}
+
+fn arr(cpu: *Cpu, op: u8) void {
+    const val = cpu.a & op;
+    const res = (val >> 1) | (@as(u8, cpu.flags.c) << 7);
+    cpu.a = res;
+    cpu.updateFlags(res);
+    cpu.flags.v = @truncate((res >> 6) ^ (res >> 5));
+    if (cpu.flags.d == 0) {
+        cpu.flags.c = @truncate(res >> 6);
+    } else {
+        // decimal mode corrects each digit on its own
+        if ((val & 0x0F) + (val & 0x01) > 0x05)
+            cpu.a = (cpu.a & 0xF0) | ((cpu.a +% 0x06) & 0x0F);
+        const carry = @as(u16, val & 0xF0) + (val & 0x10) > 0x50;
+        if (carry) cpu.a +%= 0x60;
+        cpu.flags.c = @intFromBool(carry);
+    }
+    cpu.flagsToPS();
+}
+
+fn sbx(cpu: *Cpu, op: u8) void {
+    const val = cpu.a & cpu.x;
+    cpu.cmpReg(op, val);
+    cpu.x = val -% op;
+}
+
+fn las(cpu: *Cpu, addr: u16) void {
+    cpu.sp &= cpu.loadByte(addr);
+    cpu.a = cpu.sp;
+    cpu.x = cpu.sp;
+    cpu.updateFlags(cpu.a);
+}
+
+// Which bits of A get through depends on the chip: the values VICE uses.
+const ane_magic = 0xEF;
+const lxa_magic = 0xEE;
+
+/// The stores of SHA, SHX, SHY and TAS: `val` AND the high byte of the address before indexing + 1. When the index
+/// crosses a page, the value becomes the high byte of the address, too.
+fn storeAndHigh(cpu: *Cpu, val: u8, base: u16, index: u8) void {
+    const res: u8 = val & (@as(u8, @truncate(base >> 8)) +% 1);
+    var addr: u16 = base +% index;
+    if ((addr ^ base) >> 8 != 0) addr = @as(u16, res) << 8 | (addr & 0xFF);
+    cpu.cycles_executed +%= 1; // always, as in every indexed store
+    cpu.writeByte(res, addr);
+}
+
+/// Ends the run: what `runStep()` returns then.
+fn exit(cpu: *Cpu, reason: ExitReason, cycles_before: u32) u8 {
+    cpu.exit_reason = reason;
+    cpu.cycles_last_step =
+        @as(u8, @truncate(cpu.cycles_executed -% cycles_before));
+    return 0;
+}
+
+/// Executes one instruction and returns its cycles, or 0 when the program ends: `exit_reason` tells why.
 pub fn runStep(cpu: *Cpu) u8 {
+    cpu.exit_reason = .none;
     cpu.sid.reg_written = false;
     cpu.sid.reg_changed = false;
     cpu.sid.last_change = null;
@@ -879,9 +1009,7 @@ pub fn runStep(cpu: *Cpu) u8 {
                 if (cpu.dbg_enabled) {
                     std.debug.print("[cpu] RTS EXIT!\n", .{});
                 }
-                cpu.cycles_last_step =
-                    @as(u8, @truncate(cpu.cycles_executed -% cycles_now));
-                return 0;
+                return cpu.exit(.rts, cycles_now);
             }
 
             const ret_addr: u16 = popW(cpu);
@@ -1359,14 +1487,155 @@ pub fn runStep(cpu: *Cpu) u8 {
             cpu.pc = cpu.loadWord(65534);
             cpu.flags.b = 1;
             cpu.flags.i = 1;
-            return 0;
+            return cpu.exit(.brk, cycles_now);
         },
         Asm.rti.opcode => {
             popPs(cpu);
             cpu.pc = popW(cpu);
             cpu.cycles_executed +%= 1; // the read after the opcode
         },
-        else => return 0,
+        // -- undocumented instructions
+        Asm.slo_zp.opcode => cpu.slo(addrZp(cpu)),
+        Asm.slo_zpx.opcode => cpu.slo(addrZpX(cpu)),
+        Asm.slo_abs.opcode => cpu.slo(addrAbs(cpu)),
+        Asm.slo_absx.opcode => cpu.slo(addrAbsX5(cpu)),
+        Asm.slo_absy.opcode => cpu.slo(addrAbsY5(cpu)),
+        Asm.slo_indx.opcode => cpu.slo(addrIndX(cpu)),
+        Asm.slo_indy.opcode => cpu.slo(addrIndY6(cpu)),
+
+        Asm.rla_zp.opcode => cpu.rla(addrZp(cpu)),
+        Asm.rla_zpx.opcode => cpu.rla(addrZpX(cpu)),
+        Asm.rla_abs.opcode => cpu.rla(addrAbs(cpu)),
+        Asm.rla_absx.opcode => cpu.rla(addrAbsX5(cpu)),
+        Asm.rla_absy.opcode => cpu.rla(addrAbsY5(cpu)),
+        Asm.rla_indx.opcode => cpu.rla(addrIndX(cpu)),
+        Asm.rla_indy.opcode => cpu.rla(addrIndY6(cpu)),
+
+        Asm.sre_zp.opcode => cpu.sre(addrZp(cpu)),
+        Asm.sre_zpx.opcode => cpu.sre(addrZpX(cpu)),
+        Asm.sre_abs.opcode => cpu.sre(addrAbs(cpu)),
+        Asm.sre_absx.opcode => cpu.sre(addrAbsX5(cpu)),
+        Asm.sre_absy.opcode => cpu.sre(addrAbsY5(cpu)),
+        Asm.sre_indx.opcode => cpu.sre(addrIndX(cpu)),
+        Asm.sre_indy.opcode => cpu.sre(addrIndY6(cpu)),
+
+        Asm.rra_zp.opcode => cpu.rra(addrZp(cpu)),
+        Asm.rra_zpx.opcode => cpu.rra(addrZpX(cpu)),
+        Asm.rra_abs.opcode => cpu.rra(addrAbs(cpu)),
+        Asm.rra_absx.opcode => cpu.rra(addrAbsX5(cpu)),
+        Asm.rra_absy.opcode => cpu.rra(addrAbsY5(cpu)),
+        Asm.rra_indx.opcode => cpu.rra(addrIndX(cpu)),
+        Asm.rra_indy.opcode => cpu.rra(addrIndY6(cpu)),
+
+        Asm.dcp_zp.opcode => cpu.dcp(addrZp(cpu)),
+        Asm.dcp_zpx.opcode => cpu.dcp(addrZpX(cpu)),
+        Asm.dcp_abs.opcode => cpu.dcp(addrAbs(cpu)),
+        Asm.dcp_absx.opcode => cpu.dcp(addrAbsX5(cpu)),
+        Asm.dcp_absy.opcode => cpu.dcp(addrAbsY5(cpu)),
+        Asm.dcp_indx.opcode => cpu.dcp(addrIndX(cpu)),
+        Asm.dcp_indy.opcode => cpu.dcp(addrIndY6(cpu)),
+
+        Asm.isc_zp.opcode => cpu.isc(addrZp(cpu)),
+        Asm.isc_zpx.opcode => cpu.isc(addrZpX(cpu)),
+        Asm.isc_abs.opcode => cpu.isc(addrAbs(cpu)),
+        Asm.isc_absx.opcode => cpu.isc(addrAbsX5(cpu)),
+        Asm.isc_absy.opcode => cpu.isc(addrAbsY5(cpu)),
+        Asm.isc_indx.opcode => cpu.isc(addrIndX(cpu)),
+        Asm.isc_indy.opcode => cpu.isc(addrIndY6(cpu)),
+
+        Asm.sax_zp.opcode => cpu.writeByte(cpu.a & cpu.x, addrZp(cpu)),
+        Asm.sax_zpy.opcode => cpu.writeByte(cpu.a & cpu.x, addrZpY(cpu)),
+        Asm.sax_abs.opcode => cpu.writeByte(cpu.a & cpu.x, addrAbs(cpu)),
+        Asm.sax_indx.opcode => cpu.writeByte(cpu.a & cpu.x, addrIndX(cpu)),
+
+        Asm.lax_zp.opcode => cpu.lax(addrZp(cpu)),
+        Asm.lax_zpy.opcode => cpu.lax(addrZpY(cpu)),
+        Asm.lax_abs.opcode => cpu.lax(addrAbs(cpu)),
+        Asm.lax_absy.opcode => cpu.lax(addrAbsY(cpu)),
+        Asm.lax_indx.opcode => cpu.lax(addrIndX(cpu)),
+        Asm.lax_indy.opcode => cpu.lax(addrIndY(cpu)),
+
+        Asm.anc_imm.opcode, Asm.anc_imm_2b.opcode => cpu.anc(fetchUByte(cpu)),
+        Asm.alr_imm.opcode => cpu.alr(fetchUByte(cpu)),
+        Asm.arr_imm.opcode => cpu.arr(fetchUByte(cpu)),
+        Asm.sbx_imm.opcode => cpu.sbx(fetchUByte(cpu)),
+        Asm.sbc_imm_eb.opcode => cpu.sbc(fetchUByte(cpu)),
+
+        Asm.ane_imm.opcode => {
+            cpu.a = (cpu.a | ane_magic) & cpu.x & fetchUByte(cpu);
+            cpu.updateFlags(cpu.a);
+        },
+        Asm.lxa_imm.opcode => {
+            cpu.a = (cpu.a | lxa_magic) & fetchUByte(cpu);
+            cpu.x = cpu.a;
+            cpu.updateFlags(cpu.a);
+        },
+        Asm.sha_absy.opcode => cpu.storeAndHigh(cpu.a & cpu.x, fetchWord(cpu), cpu.y),
+        Asm.sha_indy.opcode => {
+            const base: u16 = cpu.loadWordZP(fetchUByte(cpu));
+            cpu.storeAndHigh(cpu.a & cpu.x, base, cpu.y);
+        },
+        Asm.shx_absy.opcode => cpu.storeAndHigh(cpu.x, fetchWord(cpu), cpu.y),
+        Asm.shy_absx.opcode => cpu.storeAndHigh(cpu.y, fetchWord(cpu), cpu.x),
+        Asm.tas_absy.opcode => {
+            cpu.sp = cpu.a & cpu.x;
+            cpu.storeAndHigh(cpu.sp, fetchWord(cpu), cpu.y);
+        },
+        Asm.las_absy.opcode => cpu.las(addrAbsY(cpu)),
+
+        // NOPs: all but the implied ones read their operand
+        Asm.nop_1a.opcode,
+        Asm.nop_3a.opcode,
+        Asm.nop_5a.opcode,
+        Asm.nop_7a.opcode,
+        Asm.nop_da.opcode,
+        Asm.nop_fa.opcode,
+        => cpu.cycles_executed +%= 1,
+        Asm.nop_imm_80.opcode,
+        Asm.nop_imm_82.opcode,
+        Asm.nop_imm_89.opcode,
+        Asm.nop_imm_c2.opcode,
+        Asm.nop_imm_e2.opcode,
+        => _ = fetchUByte(cpu),
+        Asm.nop_zp_04.opcode,
+        Asm.nop_zp_44.opcode,
+        Asm.nop_zp_64.opcode,
+        => _ = cpu.loadByte(addrZp(cpu)),
+        Asm.nop_zpx_14.opcode,
+        Asm.nop_zpx_34.opcode,
+        Asm.nop_zpx_54.opcode,
+        Asm.nop_zpx_74.opcode,
+        Asm.nop_zpx_d4.opcode,
+        Asm.nop_zpx_f4.opcode,
+        => _ = cpu.loadByte(addrZpX(cpu)),
+        Asm.nop_abs_0c.opcode => _ = cpu.loadByte(addrAbs(cpu)),
+        Asm.nop_absx_1c.opcode,
+        Asm.nop_absx_3c.opcode,
+        Asm.nop_absx_5c.opcode,
+        Asm.nop_absx_7c.opcode,
+        Asm.nop_absx_dc.opcode,
+        Asm.nop_absx_fc.opcode,
+        => _ = cpu.loadByte(addrAbsX(cpu)),
+
+        Asm.jam_02.opcode,
+        Asm.jam_12.opcode,
+        Asm.jam_22.opcode,
+        Asm.jam_32.opcode,
+        Asm.jam_42.opcode,
+        Asm.jam_52.opcode,
+        Asm.jam_62.opcode,
+        Asm.jam_72.opcode,
+        Asm.jam_92.opcode,
+        Asm.jam_b2.opcode,
+        Asm.jam_d2.opcode,
+        Asm.jam_f2.opcode,
+        => {
+            cpu.pc -%= 1;
+            if (cpu.dbg_enabled) {
+                std.debug.print("[cpu] JAM at {X:0>4}\n", .{cpu.pc});
+            }
+            return cpu.exit(.jam, cycles_now);
+        },
     }
     cpu.cycles_last_step =
         @as(u8, @truncate(cpu.cycles_executed -% cycles_now));
@@ -1385,8 +1654,11 @@ pub fn runStep(cpu: *Cpu) u8 {
     if ((cpu.mem.data[0x01] & 0x07) != 0x5 and
         ((cpu.pc == 0xea31) or (cpu.pc == 0xea81)))
     {
-        std.debug.print("[cpu] RTI\n", .{});
+        if (cpu.dbg_enabled) {
+            std.debug.print("[cpu] RTI\n", .{});
+        }
         cpu.rti_exited = true;
+        cpu.exit_reason = .rti;
         return 0;
     }
 
