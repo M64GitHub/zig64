@@ -15,5 +15,6 @@
         "src",
         "c64asm",
         "README.md",
+        "LICENSE",
     },
 }
