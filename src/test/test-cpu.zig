@@ -92,7 +92,7 @@ test "ADC negative flag set" {
     try std.testing.expectEqual(@as(u1, 1), c64.cpu.flags.n); // Negative flag should be set!
 }
 
-test "ADC negative plus negative no overflow" {
+test "ADC negative plus negative sets overflow" {
     var c64 = try C64.init(gpa, C64.Vic.Model.pal, 0x0000);
     defer c64.deinit(gpa);
 
@@ -102,7 +102,7 @@ test "ADC negative plus negative no overflow" {
 
     try std.testing.expectEqual(@as(u8, 0x00), c64.cpu.a);
     try std.testing.expectEqual(@as(u1, 1), c64.cpu.flags.c);
-    try std.testing.expectEqual(@as(u1, 0), c64.cpu.flags.v); // No overflow
+    try std.testing.expectEqual(@as(u1, 1), c64.cpu.flags.v); // -128 + -128 does not fit
 }
 
 test "ADC signed overflow detection" {

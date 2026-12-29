@@ -421,65 +421,43 @@ pub fn branch(cpu: *Cpu, t1: u8, t2: u8) void {
 }
 
 pub fn adc(cpu: *Cpu, op: u8) void {
+    const old_a: u16 = cpu.a;
+    const m: u16 = op;
+    const bin: u16 = old_a + m + cpu.flags.c;
+    var sum: u16 = bin;
     if (cpu.flags.d == 1) {
-        // Decimal mode (BCD)
-        const sum: u16 = @as(u16, cpu.a) + @as(u16, op) +
-            @as(u16, cpu.flags.c);
-        var al: u8 = (cpu.a & 0x0F) + (op & 0x0F) + @as(u8, cpu.flags.c);
-        if (al > 0x09) al += 0x06;
-        var ah: u8 = (cpu.a >> 4) + (op >> 4) +
-            @as(u8, @intFromBool(al > 0x0F));
-        if (ah > 0x09) ah += 0x06;
-        cpu.a = ((ah & 0x0F) << 4) | (al & 0x0F);
-        cpu.flags.c = @intFromBool(sum > 0x99);
-        cpu.flags.z = @intFromBool(cpu.a == 0);
-        cpu.flags.n = @intFromBool((cpu.a & 0x80) != 0);
-        cpu.flags.v = @intFromBool(((cpu.a ^ op) & 0x80) == 0 and
-            ((cpu.a ^ sum) & 0x80) != 0);
-    } else {
-        const old_a: u8 = cpu.a;
-        const m: u8 = op;
-        const sum: u16 = @as(u16, old_a) + @as(u16, m) + @as(u16, cpu.flags.c);
-        cpu.a = @truncate(sum);
-        cpu.flags.c = @intFromBool(sum > 0xFF);
-        const signs_match = ((old_a ^ m) & 0x80) == 0;
-        const sign_flipped = ((old_a ^ cpu.a) & 0x80) != 0;
-        cpu.flags.v =
-            @intFromBool(signs_match and sign_flipped and (sum <= 0xFF));
+        var lo: u16 = (old_a & 0x0F) + (m & 0x0F) + cpu.flags.c;
+        if (lo > 0x09) lo = ((lo + 0x06) & 0x0F) + 0x10;
+        sum = (old_a & 0xF0) + (m & 0xF0) + lo;
     }
-    cpu.updateFlags(cpu.a);
+    // decimal mode: N and V are from before the high digit is corrected, Z is the one of the binary sum
+    cpu.flags.v = @intFromBool((old_a ^ sum) & (m ^ sum) & 0x80 != 0);
+    const n = sum & 0x80 != 0;
+    if (cpu.flags.d == 1 and sum > 0x9F) sum += 0x60;
+    cpu.flags.c = @intFromBool(sum > 0xFF);
+    cpu.a = @truncate(sum);
+    cpu.flags.z = @intFromBool(bin & 0xFF == 0);
+    cpu.flags.n = @intFromBool(n);
+    cpu.flagsToPS();
 }
 
 pub fn sbc(cpu: *Cpu, op: u8) void {
+    const old_a: u8 = cpu.a;
+    const borrow: i16 = 1 - @as(i16, cpu.flags.c);
+    const result: i16 = @as(i16, old_a) - @as(i16, op) - borrow;
+    const bin: u8 = @truncate(@as(u16, @bitCast(result)));
+    cpu.a = bin;
     if (cpu.flags.d == 1) {
-        // Decimal mode (BCD)
-        var al: i16 = @as(i16, cpu.a & 0x0F) - @as(i16, op & 0x0F) -
-            @as(i16, 1 - cpu.flags.c);
-        if (al < 0) al -= 0x06;
-        var ah: i16 = @as(i16, cpu.a >> 4) - @as(i16, op >> 4) -
-            @as(i16, @intFromBool(al < 0));
-        if (ah < 0) ah -= 0x06;
-        const al_u8: u8 = @as(u8, @truncate(@as(u16, @bitCast(al & 0x0F))));
-        const ah_u8: u8 = @as(u8, @truncate(@as(u16, @bitCast(ah & 0x0F))));
-        cpu.a = (ah_u8 << 4) | al_u8;
-        const result: i16 = @as(i16, cpu.a) - @as(i16, op) -
-            @as(i16, 1 - cpu.flags.c);
-        cpu.flags.c = @intFromBool(result >= 0);
-        cpu.flags.z = @intFromBool(cpu.a == 0);
-        cpu.flags.n = @intFromBool((cpu.a & 0x80) != 0);
-        cpu.flags.v = @intFromBool(((cpu.a ^ op) & 0x80) != 0 and
-            ((cpu.a ^ result) & 0x80) != 0);
-    } else {
-        const old_a: u8 = cpu.a;
-        const m: u8 = op;
-        const result: i16 = @as(i16, old_a) - @as(i16, m) -
-            @as(i16, 1 - cpu.flags.c);
-        cpu.a = @intCast(result & 0xFF); // Fixed type error!
-        cpu.flags.c = @intFromBool(result >= 0);
-        cpu.flags.v = @intFromBool(((old_a ^ m) & (old_a ^ cpu.a) & 0x80) != 0);
+        var lo: i16 = @as(i16, old_a & 0x0F) - @as(i16, op & 0x0F) - borrow;
+        if (lo < 0) lo = ((lo - 0x06) & 0x0F) - 0x10;
+        var dec: i16 = @as(i16, old_a & 0xF0) - @as(i16, op & 0xF0) + lo;
+        if (dec < 0) dec -= 0x60;
+        cpu.a = @truncate(@as(u16, @bitCast(dec)));
     }
-
-    cpu.updateFlags(cpu.a);
+    // decimal mode: all flags are the ones of the binary result
+    cpu.flags.c = @intFromBool(result >= 0);
+    cpu.flags.v = @intFromBool((old_a ^ op) & (old_a ^ bin) & 0x80 != 0);
+    cpu.updateFlags(bin);
 }
 
 pub fn asl(cpu: *Cpu, op: u8) u8 {
