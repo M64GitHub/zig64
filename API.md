@@ -62,7 +62,7 @@ The main emulator struct, combining CPU, memory, VIC, and SID for a complete C64
       frame_count: u32
   ) u32
   ```
-  Runs the CPU for a specified number of frames, returning the number executed; frame timing adapts to PAL or NTSC VIC settings for accurate synchronization.
+  Runs the CPU for a specified number of frames, or until the program ends, returning the number of whole frames executed; frame timing adapts to PAL or NTSC VIC settings for accurate synchronization.
 
   ```zig
   pub fn callSidTrace(
@@ -185,17 +185,11 @@ The core component executing 6510 instructions, driving the virtual C64 system.
 
   ```zig
   pub fn reset(
-      cpu: *Cpu
+      cpu: *Cpu,
+      hard: bool
   ) void
   ```
-  Resets the CPU state (registers, flags) without altering memory.
-
-  ```zig
-  pub fn hardReset(
-      cpu: *Cpu
-  ) void
-  ```
-  Performs a full reset, clearing both CPU state and memory.
+  Resets the CPU state (registers, flags, cycles). With `hard`, it clears the memory, too.
 
   ```zig
   pub fn writeMem(

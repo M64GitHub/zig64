@@ -2121,3 +2121,30 @@ test "a JAM opcode stops the CPU for good" {
         }
     }
 }
+
+// ---- reset, frames
+
+test "reset leaves the memory alone, a hard reset clears it" {
+    const c64 = try C64.init(testing.allocator, C64.Vic.Model.pal, 0x1000);
+    defer c64.deinit(testing.allocator);
+    c64.cpu.writeMem(&.{ 0xA9, 0x42 }, 0x1000); // LDA #$42
+    _ = c64.cpu.runStep();
+    c64.cpu.reset(false);
+    try testing.expectEqual(@as(u8, 0), c64.cpu.a);
+    try testing.expectEqual(@as(u32, 0), c64.cpu.cycles_executed);
+    try testing.expectEqual(@as(u8, 0x42), c64.mem.data[0x1001]);
+    c64.cpu.reset(true);
+    try testing.expectEqual(@as(u8, 0), c64.mem.data[0x1001]);
+}
+
+test "runFrames runs whole frames and stops when the program ends" {
+    const c64 = try C64.init(testing.allocator, C64.Vic.Model.pal, 0x1000);
+    defer c64.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 0), c64.runFrames(0));
+    c64.cpu.writeMem(&.{ 0x4C, 0x00, 0x10 }, 0x1000); // JMP $1000
+    try testing.expectEqual(@as(u32, 3), c64.runFrames(3));
+    const cycles = c64.cpu.cycles_executed;
+    try testing.expect(cycles >= 3 * 19656 and cycles < 3 * 19656 + 50);
+    c64.cpu.writeMem(&.{0x60}, 0x1000); // RTS
+    try testing.expectEqual(@as(u32, 0), c64.runFrames(3));
+}

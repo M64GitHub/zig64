@@ -113,7 +113,7 @@ fn doReset(cpu: *Cpu) void {
 
 // Reset Cpu and clear memory
 fn doHardReset(cpu: *Cpu) void {
-    cpu.reset();
+    cpu.doReset();
     cpu.mem.clear();
 }
 
@@ -125,7 +125,7 @@ pub fn reset(cpu: *Cpu, hard: bool) void {
     } else {
         if (cpu.dbg_enabled)
             std.debug.print("[cpu] reset\n", .{});
-        cpu.reset();
+        cpu.doReset();
     }
 }
 

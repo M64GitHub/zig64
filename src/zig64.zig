@@ -153,8 +153,8 @@ pub fn run(c64: *C64) void {
     while (c64.cpu.runStep() != 0) {}
 }
 
+/// Runs for a number of frames, or until the program ends. Returns the number of whole frames executed.
 pub fn runFrames(c64: *C64, frame_count: u32) u32 {
-    if (frame_count == 0) return;
     var frames_executed: u32 = 0;
     var cycles_max: u32 = 0;
     var cycles: u32 = 0;
@@ -163,13 +163,14 @@ pub fn runFrames(c64: *C64, frame_count: u32) u32 {
     if (c64.vic.model == .ntsc) cycles_max = Vic.Timing.cyclesVsyncNtsc;
 
     while (frames_executed < frame_count) {
-        cycles += c64.cpu.runStep();
+        const step = c64.cpu.runStep();
+        if (step == 0) break;
+        cycles += step;
         if (cycles >= cycles_max) {
             frames_executed += 1;
-            cycles = 0;
+            cycles -= cycles_max;
         }
     }
-    c64.cpu.frame_ctr += frames_executed;
     return frames_executed;
 }
 
