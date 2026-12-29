@@ -483,6 +483,9 @@ zig build
 zig build test
 ```
 
+#### Compare with VICE:
+The scripts in [tools/vice](tools/vice/README.md) run random programs, single instructions and real tunes in VICE and in zig64, and show the first SID write that differs. They are optional, and need Python and VICE.
+
 <br>
 
 ## Using zig64 In Your Project
