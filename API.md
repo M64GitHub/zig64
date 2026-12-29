@@ -760,7 +760,7 @@ A C64 that keeps running, with both CIAs, interrupts, bad lines and `$01` bankin
       chargen: ?*const [0x1000]u8 = null,
   }
   ```
-  ROM images of your own. Without them, there is RAM instead of BASIC and the characters, and a stand-in for the KERNAL: the interrupt vectors, saving the registers, the jumps through `$0314`, `$0316` and `$0318`, the exits `$EA31`, `$EA34`, `$EA61`, `$EA7B`, `$EA7E`, `$EA81` and `$FEBC`, and the jiffy clock. Every other routine returns immediately; `GETIN` and `STOP` say that no key is pressed.
+  ROM images of your own. Without them, there is RAM instead of BASIC and the characters, and a stand-in for the KERNAL: the interrupt vectors, saving the registers, the jumps through `$0314`, `$0316` and `$0318`, a default handler that also acknowledges the raster interrupt, the exits `$EA31`, `$EA34`, `$EA61`, `$EA7B`, `$EA7E`, `$EA81` and `$FEBC`, and the jiffy clock. Every other routine returns immediately; `GETIN` and `STOP` say that no key is pressed.
 
   ```zig
   SidHooks = struct {
@@ -769,7 +769,7 @@ A C64 that keeps running, with both CIAs, interrupts, bad lines and `$01` bankin
       read: ?*const fn (ctx: ?*anyopaque, cycle: u64, addr: u16) u8 = null,
   }
   ```
-  Called for every access to `$D400`-`$D7FF` and `$DE00`-`$DFFF` while I/O is visible, with the raw address, so that a second and a third SID need nothing else. `cycle` is the one of the access itself, not of the instruction. Read-modify-write instructions (e.g., `INC $D404`) write twice, like on a real 6510. `c64.sid` keeps following the writes to `$D400`-`$D418`.  
+  Called for every access to `$D400`-`$D7FF` and `$DE00`-`$DFFF` while I/O is visible, with the raw address, so that a second and a third SID need nothing else. `cycle` is the one of the access itself, not of the instruction. Read-modify-write instructions (e.g., `INC $D404`) write twice, like on a real 6510. `c64.sid` keeps following the writes to `$D400`-`$D418`, and only these: a real SID repeats every 32 bytes up to `$D7FF`, so if there is only one, the hook should use `addr & 0x1F` (some tunes only write to `$D420` or above).  
   Without a `read` hook, reads return the last value written, and 0 from `$D419` on.
   - **Example**: a player that feeds a SID emulation
     ```zig
@@ -797,10 +797,11 @@ A C64 that keeps running, with both CIAs, interrupts, bad lines and `$01` bankin
   ```
   What is visible at an address, RAM or ROM. It never touches the chips: where the CPU sees I/O, it returns the RAM below.
 
-- **Limits**: sprites take no cycles from the CPU, and there is no keyboard.
+- **Limits**: there is no keyboard, and sprites take their cycles from the CPU, but never collide.
+- **Without a BASIC ROM**, `$A000`-`$BFFF` is always RAM. A few tunes play the ROM as samples, they need `roms.basic`.
 
 ## Cia
-The timers and interrupts of a CIA 6526, exact to the cycle. Without the TOD clock and the serial port, whose registers only store what is written.
+The timers, the clock and the interrupts of a CIA 6526 (the old one), exact to the cycle. Without the serial port, whose register only stores what is written.
 
 - **Fields**:
   ```zig
@@ -810,6 +811,8 @@ The timers and interrupts of a CIA 6526, exact to the cycle. Without the TOD clo
   icr_flags: u8,   // What has happened since the last read of $DC0D or $DD0D; bit 7: the interrupt line is active
   ports: [4]u8,    // The data and direction registers of the ports
   inputs: [2]u8,   // What is connected to the ports
+  tod: [4]u8,      // The clock: tenths, seconds, minutes, hours (BCD, bit 7 of the hours: PM)
+  alarm: [4]u8,    // The time of the alarm
   clock: u64,      // All cycles before this one are done: a CIA only catches up when it matters
   ```
   ```zig
@@ -847,6 +850,7 @@ What a program sees of the VIC's timing while a machine is on. (`Vic` does this 
   line_cycles: u8,  // Cycles per line: 63 (PAL), 65 (NTSC)
   regs: [0x40]u8,   // What was written to $D000-$D03F
   irq_flags: u8,    // $D019
+  sprites: u8,      // The sprites that take cycles in this line
   ```
 
 ## Asm

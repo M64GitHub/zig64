@@ -69,7 +69,8 @@ pub fn powerOn(c64: *C64, options: PowerOn) void {
     mem[0x00] = 0x2F;
     mem[0x01] = 0x37;
     mem[0x02A6] = @intFromBool(c64.vic.model == .pal);
-    for ([_]u16{ kernal.irq_default, kernal.brk_default, kernal.nmi_default }, 0..) |address, i| {
+    const irq_default: u16 = if (options.roms.kernal == null) kernal.irq_default else 0xEA31;
+    for ([_]u16{ irq_default, kernal.brk_default, kernal.nmi_default }, 0..) |address, i| {
         std.mem.writeInt(u16, mem[0x0314 + 2 * i ..][0..2], address, .little);
     }
     c64.sid.registers = @splat(0);

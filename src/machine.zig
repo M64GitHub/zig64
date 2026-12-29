@@ -75,6 +75,11 @@ pub const idle_loop: u16 = 0x0001;
 pub const clock_start = 128;
 const timer_start = clock_start - 66;
 
+// The mains drive the clocks of the CIAs: cycles between two pulses at 50 and 60 Hz, and the first one after the start.
+const mains_pal = 19706;
+const mains_ntsc = 17046;
+const mains_start = 19209;
+
 pub fn init(cpu: *Cpu, model: Vic.Model, options: PowerOn) Machine {
     var m = Machine{
         .clock = clock_start,
@@ -92,6 +97,13 @@ pub fn init(cpu: *Cpu, model: Vic.Model, options: PowerOn) Machine {
     m.cia1.write(5, @truncate(latch >> 8), 0);
     m.cia1.write(13, 0x81, timer_start - 4);
     m.cia1.write(14, 0x01, timer_start);
+    for ([_]*Cia{ &m.cia1, &m.cia2 }) |cia| {
+        cia.pulse_period = switch (model) {
+            .pal => mains_pal,
+            .ntsc => mains_ntsc,
+        };
+        cia.pulse_next = clock_start + mains_start;
+    }
     return m;
 }
 

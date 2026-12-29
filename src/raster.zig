@@ -1,5 +1,5 @@
 //! The VIC-II as a program sees its timing when a machine is on (`c64.powerOn()`): the current line, the raster interrupt,
-//! and the cycles it takes from the CPU in bad lines. No picture, no sprites.
+//! and the cycles it takes from the CPU for bad lines and sprites. No picture, and no collisions.
 const std = @import("std");
 const Vic = @import("vic.zig");
 const IrqLine = @import("irqline.zig");
@@ -16,6 +16,13 @@ line_start: u64 = 0,
 frame: u64 = 0,
 /// The screen was on in line $30: this frame has bad lines.
 den: bool = false,
+/// The sprites whose data the VIC reads in this line, the position in their 63 bytes, and for the ones with double height:
+/// whether the row is over after this line.
+sprites: u8 = 0,
+sprite_bytes: [8]u6 = @splat(0),
+row_ends: u8 = 0xFF,
+/// How far the sprites are in this line, see `sync()`.
+stage: enum { rows, first_check, second_check, done } = .rows,
 irq_flags: u8 = 0, // $D019, bits 0-3
 irq: IrqLine = .{},
 /// Nothing happens before this cycle: no new line, no cycle taken from the CPU.
@@ -27,6 +34,15 @@ const last_bad_line = 0xF7;
 /// three of them, more than three writes in a row do not exist.)
 const steal_from = 11;
 const steal_until = 54;
+
+// The 16th cycle ends a row of a sprite. In the 55th and 56th, the VIC looks which sprites begin in this line, and in the
+// 56th it goes on with the ones of double height. From the 55th on, it takes the bus for sprite 0: 3 cycles ahead, as in a
+// bad line, and 2 for the data. The others follow at a distance of 2 cycles, the last ones at the start of the next line.
+// All of this is one cycle later on NTSC, with its longer lines, but for the double height.
+const row_cycle = 15;
+const check_cycle = 54;
+const height_cycle = 55;
+const sprite_cycles = 5;
 
 /// Where the beam is when a tune starts in cycle `start`: measured in VICE.
 pub fn init(model: Vic.Model, start: u64) Raster {
@@ -45,34 +61,120 @@ fn badLine(r: *const Raster) bool {
         r.line & 7 == r.regs[0x11] & 7;
 }
 
-/// Goes on to the line of cycle `now`.
+/// Goes on to cycle `now`.
 pub fn sync(r: *Raster, now: u64) void {
-    while (now >= r.line_start + r.line_cycles) {
-        r.line_start += r.line_cycles;
-        r.line += 1;
-        if (r.line == r.lines) {
-            r.line = 0;
-            r.frame += 1;
-            r.den = false;
+    while (true) {
+        const cycle = now - r.line_start;
+        switch (r.stage) {
+            .rows => {
+                if (cycle < row_cycle) break;
+                r.endRows();
+                r.stage = .first_check;
+            },
+            .first_check => {
+                if (cycle < r.checkCycle()) break;
+                r.beginSprites();
+                if (r.checkCycle() == height_cycle) r.nextHalfRow();
+                r.stage = .second_check;
+            },
+            .second_check => {
+                if (cycle < r.checkCycle() + 1) break;
+                r.beginSprites();
+                if (r.checkCycle() + 1 == height_cycle) r.nextHalfRow();
+                r.stage = .done;
+            },
+            .done => {
+                if (cycle < r.line_cycles) break;
+                r.nextLine();
+                r.stage = .rows;
+            },
         }
-        if (r.line == first_bad_line and r.regs[0x11] & 0x10 != 0) r.den = true;
-        // line 0 is one cycle late
-        if (r.line == r.compareLine()) r.trigger(r.line_start + @intFromBool(r.line == 0));
     }
     r.schedule(now);
+}
+
+fn nextLine(r: *Raster) void {
+    r.line_start += r.line_cycles;
+    r.line += 1;
+    if (r.line == r.lines) {
+        r.line = 0;
+        r.frame += 1;
+        r.den = false;
+    }
+    if (r.line == first_bad_line and r.regs[0x11] & 0x10 != 0) r.den = true;
+    // line 0 is one cycle late
+    if (r.line == r.compareLine()) r.trigger(r.line_start + @intFromBool(r.line == 0));
+}
+
+/// Double height: a row ends every other line.
+fn nextHalfRow(r: *Raster) void {
+    r.row_ends ^= r.regs[0x17] & r.sprites;
+}
+
+fn checkCycle(r: *const Raster) u8 {
+    return check_cycle + (r.line_cycles - 63) / 2;
+}
+
+fn beginSprites(r: *Raster) void {
+    for (0..8) |n| {
+        const bit = @as(u8, 1) << @intCast(n);
+        if (r.regs[0x15] & bit == 0 or r.sprites & bit != 0) continue;
+        if (r.regs[2 * n + 1] != @as(u8, @truncate(r.line))) continue;
+        r.sprites |= bit;
+        r.sprite_bytes[n] = 0;
+        r.row_ends |= bit;
+    }
+}
+
+fn endRows(r: *Raster) void {
+    for (0..8) |n| {
+        const bit = @as(u8, 1) << @intCast(n);
+        if (r.sprites & r.row_ends & bit == 0) continue;
+        r.sprite_bytes[n] +%= 3;
+        if (r.sprite_bytes[n] == 63) r.sprites &= ~bit;
+    }
+}
+
+/// Back to normal height, which ends the row at once. In the cycle before the VIC counts, this mixes up the bits of the
+/// old and the new position ("sprite crunch").
+fn setHeight(r: *Raster, double: u8, now: u64) void {
+    const changed = ~double & ~r.row_ends;
+    if (now - r.line_start == row_cycle - 1) for (&r.sprite_bytes, 0..) |*byte, n| {
+        if (changed & @as(u8, 1) << @intCast(n) == 0) continue;
+        const new = byte.* +% 3;
+        byte.* = ((0x2A & byte.* & new) | (0x15 & (byte.* | new))) -% 3;
+    };
+    r.row_ends |= changed;
 }
 
 fn schedule(r: *Raster, now: u64) void {
     r.next = r.line_start + r.line_cycles;
     if (r.badLine() and now < r.line_start + steal_until) r.next = r.line_start + steal_from;
+    // with sprites, every read has to look
+    if (r.sprites | r.regs[0x15] != 0) r.next = now;
 }
 
 /// How many cycles a read in cycle `now` has to wait for the VIC.
 pub fn stolen(r: *Raster, now: u64) u8 {
-    r.sync(now);
-    if (now < r.next or !r.badLine()) return 0;
-    r.next = r.line_start + r.line_cycles;
-    return @intCast(r.line_start + steal_until - now);
+    var cycle = now;
+    while (true) : (cycle += 1) {
+        r.sync(cycle);
+        if (!r.takesBus(cycle)) return @intCast(cycle - now);
+    }
+}
+
+fn takesBus(r: *const Raster, now: u64) bool {
+    const cycle = now - r.line_start;
+    if (cycle >= steal_from and cycle < steal_until and r.badLine()) return true;
+    if (r.sprites == 0) return false;
+    // since the beginning of the block for sprite 0, which can be in the line before
+    const start = r.checkCycle();
+    const since = if (cycle >= start) cycle - start else cycle + r.line_cycles - start;
+    for (0..8) |n| {
+        if (r.sprites & @as(u8, 1) << @intCast(n) == 0) continue;
+        if (since >= 2 * n and since < 2 * n + sprite_cycles) return true;
+    }
+    return false;
 }
 
 fn trigger(r: *Raster, now: u64) void {
@@ -120,6 +222,8 @@ pub fn write(r: *Raster, reg: u6, value: u8, now: u64) void {
             if (r.compareLine() != compare and r.compareLine() == r.line) r.trigger(now);
             r.schedule(now);
         },
+        0x15 => r.schedule(now),
+        0x17 => r.setHeight(value, now),
         0x19, 0x1A => r.updateLine(now),
         else => {},
     }

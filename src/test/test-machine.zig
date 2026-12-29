@@ -228,6 +228,32 @@ test "a one-shot timer stops, and reading the ICR clears it" {
     try testing.expectEqualSlices(u8, &.{ 1, 0, 0x08, 20 }, s.values(&buf));
 }
 
+test "the clock of the CIA" {
+    var cia = C64.Cia{ .pulse_next = 100, .pulse_period = 100 };
+    // it stands still at 1 o'clock until somebody sets it
+    try testing.expectEqual(@as(u8, 0), cia.read(8, 100_000));
+    try testing.expectEqual(@as(u8, 1), cia.read(11, 100_000));
+    try testing.expectEqual(@as(u8, 0), cia.read(8, 100_000));
+    // 11:59:59.9 PM, the alarm is at midnight. Bit 7 of CRA: 5 pulses are a tenth of a second, not 6
+    cia.write(14, 0x80, 100_001);
+    cia.write(15, 0x80, 100_002);
+    for ([_]u4{ 11, 10, 9, 8 }, [_]u8{ 0x12, 0, 0, 0 }) |reg, value| cia.write(reg, value, 100_003);
+    cia.write(15, 0, 100_004);
+    for ([_]u4{ 11, 10, 9, 8 }, [_]u8{ 0x91, 0x59, 0x59, 9 }) |reg, value| cia.write(reg, value, 100_005);
+    cia.write(13, 0x84, 100_006);
+    try testing.expectEqual(@as(u8, 9), cia.read(8, 100_500));
+    try testing.expectEqual(@as(?u64, null), cia.line.since);
+    cia.sync(100_600);
+    try testing.expect(cia.line.since != null);
+    try testing.expectEqual(@as(u8, 0x84), cia.read(13, 100_600));
+    // reading the hours holds the time until the tenths are read
+    try testing.expectEqual(@as(u8, 0x12), cia.read(11, 100_600));
+    try testing.expectEqual(@as(u8, 0), cia.read(9, 107_600));
+    try testing.expectEqual(@as(u8, 0), cia.read(8, 107_600));
+    try testing.expectEqual(@as(u8, 1), cia.read(9, 107_600));
+    try testing.expectEqual(@as(u8, 4), cia.read(8, 107_600));
+}
+
 // ---- interrupts
 
 /// SEI, timer A of `cia` interrupts every `period` + 1 cycles, `vector` points to $1200.
@@ -240,6 +266,18 @@ fn timerInterrupt(c: *Code, cia: u16, period: u16, vector: u16) void {
     c.set(cia + 5, @truncate(period >> 8));
     c.set(cia + 0xD, 0x81);
     c.set(cia + 0xE, 0x11);
+}
+
+test "the default handler acknowledges the raster interrupt" {
+    const s = try Setup.init(.pal);
+    defer s.deinit();
+    var c = Code{};
+    c.set(0xDC0D, 0x7F);
+    c.set(0xD01A, 1);
+    c.add(&.{0x58}); // CLI
+    c.stay();
+    try testing.expectEqual(.cycle, s.run(c.bytes(), 10 * 19656));
+    try testing.expectEqual(@as(u8, 10), s.c64.mem.data[0xA2]);
 }
 
 test "RTI in $DD0C acknowledges the NMI" {
@@ -373,6 +411,37 @@ test "a bad line takes 43 cycles, less while the CPU writes" {
         try testing.expectEqual(@as(u64, if (at == 8) 42 else 43), try stolen(&sta, 4, at));
         try testing.expectEqual(@as(u64, if (at == 6) 42 else if (at == 7) 41 else 43), try stolen(&inc, 6, at));
         try testing.expectEqual(@as(u64, if (at == 7) 42 else if (at == 8) 41 else 43), try stolen(&jsr, 12, at));
+    }
+}
+
+/// Cycles the VIC takes in one frame, screen off, with these sprites in line 100.
+fn stolenBySprites(model: C64.Vic.Model, sprites: u8, double: u8) !u64 {
+    const s = try Setup.init(model);
+    defer s.deinit();
+    var c = Code{};
+    c.add(&.{0x78});
+    c.set(0xD011, 0x0B);
+    for (0..8) |n| c.set(0xD001 + 2 * @as(u16, @intCast(n)), 100);
+    c.set(0xD017, double);
+    c.set(0xD015, sprites);
+    c.add(&.{ 0x8D, 0, 0xD4 });
+    c.delay(15_000); // until behind line 200
+    c.add(&.{ 0x8D, 1, 0xD4 });
+    c.stay();
+    _ = s.run(c.bytes(), 19_000);
+    return s.writes.items[1].cycle - s.writes.items[0].cycle - 15_000 - 4;
+}
+
+test "sprites take cycles in 21 lines, or 42" {
+    for ([_]C64.Vic.Model{ .pal, .ntsc }) |model| {
+        try testing.expectEqual(@as(u64, 0), try stolenBySprites(model, 0, 0));
+        try testing.expectEqual(@as(u64, 21 * 5), try stolenBySprites(model, 0x01, 0));
+        try testing.expectEqual(@as(u64, 21 * 5), try stolenBySprites(model, 0x80, 0));
+        try testing.expectEqual(@as(u64, 42 * 5), try stolenBySprites(model, 0x01, 0x01));
+        try testing.expectEqual(@as(u64, 21 * 7), try stolenBySprites(model, 0x03, 0)); // neighbours: one block
+        try testing.expectEqual(@as(u64, 21 * 9), try stolenBySprites(model, 0x05, 0)); // too close to let go of the bus
+        try testing.expectEqual(@as(u64, 21 * 10), try stolenBySprites(model, 0x09, 0)); // two blocks
+        try testing.expectEqual(@as(u64, 21 * 19), try stolenBySprites(model, 0xFF, 0));
     }
 }
 

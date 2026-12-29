@@ -2,7 +2,8 @@
 //! $0316 and $0318, and the exits. The timing is the one of the original. Everything else is RTS, so that a call to any
 //! other routine returns.
 
-pub const irq_default = 0xEA31;
+/// Not the original's $EA31: this one acknowledges the raster interrupt, too. Some tunes switch it on without a handler.
+pub const irq_default = 0xEC00;
 pub const brk_default = 0xFE66;
 pub const nmi_default = 0xFE47;
 
@@ -27,6 +28,14 @@ pub const rom: [0x2000]u8 = blk: {
     const restore = .{ 0x68, 0xA8, 0x68, 0xAA, 0x68, 0x40 }; // PLA, TAY, PLA, TAX, PLA, RTI
     put(&r, 0xEA81, &restore);
     put(&r, 0xFEBC, &restore);
+    // as long as the default handler of VICE's player
+    put(&r, irq_default, &(.{
+        0xEE, 0xA2, 0x00, 0xD0, 0x06, // INC $00A2, BNE end
+        0xE6, 0xA1, 0xD0, 0x02, //      INC $A1, BNE end
+        0xE6, 0xA0, //                  INC $A0
+        0x0E, 0x19, 0xD0, //       end: ASL $D019
+        0xAD, 0x0D, 0xDC, //            LDA $DC0D
+    } ++ restore));
     put(&r, brk_default, &restore);
     put(&r, nmi_default, &.{ 0x2C, 0x0D, 0xDD, 0x40 }); // BIT $DD0D, RTI
     put(&r, 0xFE43, &.{ 0x78, 0x6C, 0x18, 0x03 }); // NMI: SEI, JMP ($0318)

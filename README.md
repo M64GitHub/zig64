@@ -19,13 +19,13 @@ This project **sparked from a passion for Commodore 64 SID music**, aiming to re
   Implements all 256 opcodes of the MOS 6510 with exact timing and behavior, the undocumented ones included (e.g., `LAX`, `SAX`, `DCP`, `SBX`), ensuring faithful program execution down to the cycle.
 
 - **A Machine That Keeps Running, With Real Interrupts**  
-  `c64.powerOn()` turns the core into a C64 with both CIAs, IRQ and NMI, raster interrupts, bad lines and `$01` banking. It plays RSID tunes: digi samples on NMI timers, raster splits, and players that never return from init. No ROM needed, a small stand-in for the KERNAL's interrupt handling is built in.
+  `c64.powerOn()` turns the core into a C64 with both CIAs and their clocks, IRQ and NMI, raster interrupts, the cycles for bad lines and sprites, and `$01` banking. It plays RSID tunes: digi samples on NMI timers, raster splits, and players that never return from init. No ROM needed, a small stand-in for the KERNAL's interrupt handling is built in.
 
 - **SID Access With the Exact Cycle**  
   Hooks report every read and write of a SID register together with the cycle it happens in, ready to drive a SID emulation like reSID. They see the raw address, so 2SID and 3SID tunes work, too.
 
 - **Checked Against VICE**  
-  CPU, CIA, interrupt and bad line timing are compared with VICE by random programs, register by register and cycle by cycle. In a test set of RSID tunes from HVSC, 31 write every SID register in exactly the same cycle as in VICE's cycle-exact `x64sc`, up to 90,000 writes in 8 seconds.
+  CPU, CIA, interrupt, bad line and sprite timing are compared with VICE by random programs, register by register and cycle by cycle. In a test set of RSID tunes from HVSC, 34 write every SID register in exactly the same cycle as in VICE's cycle-exact `x64sc`, up to 90,000 writes in 8 seconds.
 
 - **Know Why a Program Ended**  
   `cpu.exit_reason` tells a normal return from an interrupt exit, a `BRK` or a crash on a `JAM` opcode.
@@ -148,9 +148,9 @@ There are two ways to run a program. `call()`, `callSidTrace()`, `run()` and `ru
 
 - **Running**: `start()` sets the entry point, and `runUntil()` runs up to a cycle. The cycle is absolute, so playing in steps of a buffer or a frame does not drift. If the routine returns, the CPU idles with interrupts on, as in a SID player.
 - **Interrupts**: CIA 1 and the raster interrupt drive the IRQ, CIA 2 drives the NMI. Tricks that depend on the exact cycle work, such as acknowledging an NMI with an `RTI` in `$DD0C`.
-- **Timing**: The VIC takes cycles in bad lines, depending on `$D011`, and the CPU goes on as long as it only writes. Sprites do not take cycles yet.
+- **Timing**: The VIC takes cycles for bad lines, depending on `$D011`, and for sprites, and the CPU goes on as long as it only writes.
 - **Memory**: `$01` decides whether the CPU sees RAM, ROM or I/O. `c64.mem.data` is always the RAM. Bring your own KERNAL, BASIC or character ROM with `powerOn()`, or go without.
-- **Not there yet**: the TOD clocks and serial ports of the CIAs, and the keyboard.
+- **Not there yet**: the serial ports of the CIAs, the keyboard, and sprite collisions.
 
 **Ram64k: System RAM**  
 `Ram64k` acts as the central memory pool, accepting writes from `C64.loadPrg()` and `Cpu.writeByte()`. It feeds instruction data to `Cpu` and register values to `Vic` and `Sid`, ensuring system-wide consistency.
