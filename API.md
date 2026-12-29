@@ -11,6 +11,7 @@ The main emulator struct, combining CPU, memory, VIC, and SID for a complete C64
   vic: Vic,          // Video Timing / Raster Beamer
   sid: Sid,          // SID registers
   dbg_enabled: bool, // Enables debug logging for the emulator
+  machine: ?Machine, // The machine with interrupts, null until powerOn()
   ```
 
 - **Functions**:
@@ -55,6 +56,15 @@ The main emulator struct, combining CPU, memory, VIC, and SID for a complete C64
   ) void
   ```
   Calls a specific assembly subroutine at the given address, resetting CPU state, tracking SID register changes via `sid.ext_reg_written` and `sid.ext_reg_changed`, and returning on RTS.
+
+  ```zig
+  pub fn callWithLimit(
+      c64: *C64,
+      address: u16,
+      max_cycles: u32
+  ) bool
+  ```
+  The same as `call()`, but gives up after `max_cycles` (0: never). Returns true if the routine has ended (`cpu.exit_reason` tells how), false if it was still running.
 
   ```zig
   pub fn runFrames(
@@ -109,6 +119,62 @@ The main emulator struct, combining CPU, memory, VIC, and SID for a complete C64
     ```
     Traces SID changes from a subroutine at `$0800`, printing each change with cycle and register details.
 
+- **Functions for programs with interrupts** (see [Machine](#machine)):
+  ```zig
+  pub fn powerOn(
+      c64: *C64,
+      options: PowerOn
+  ) void
+  ```
+  Turns on the machine: resets the RAM (0 below `$0800`, above it 128 bytes of `$FF` and 128 bytes of 0 in turn, as in VICE), and puts all chips into the state a SID player starts an RSID tune in. That is the environment of HVSC's `SID_file_format.txt`: `$01` = `$37`, CIA 1 timer A running at 60 Hz with its IRQ active, all other timers stopped, the raster interrupt off, and `$02A6` = 1 for PAL or 0 for NTSC. As in VICE, the volume is 15 (the write hook sees this write), and the raster compare value is 0.  
+  Load the program into `c64.mem.data` after this. The model comes from `C64.init()`.
+
+  ```zig
+  pub fn poke(
+      c64: *C64,
+      addr: u16,
+      value: u8
+  ) void
+  ```
+  Writes like a program does, to whatever `$01` makes visible, but takes no time. For setting up I/O registers between `powerOn()` and `start()`.
+  - **Example**: the start conditions of a PSID that plays on the raster interrupt
+    ```zig
+    c64.poke(0xDC0D, 0x7F); // CIA 1: no interrupts
+    c64.poke(0xD01A, 0x01); // raster interrupt on
+    ```
+
+  ```zig
+  pub fn start(
+      c64: *C64,
+      address: u16,
+      a: u8
+  ) void
+  ```
+  Sets the entry point, and A, X and Y (the song number, counted from 0). Nothing runs yet. If the routine returns, the CPU idles in an endless loop with interrupts on.
+
+  ```zig
+  pub fn runUntil(
+      c64: *C64,
+      cycle: u64
+  ) Stop
+  ```
+  Runs until `c64.machine.?.clock` reaches `cycle`. The cycle is absolute, so that nothing drifts. It ends after a whole instruction: the clock can be some cycles past `cycle`, and the next call takes that into account.
+  ```zig
+  Stop = enum {
+      cycle, // The cycle was reached
+      brk,   // BRK while $0316 still points to the KERNAL: the program has crashed. With a handler of its own it goes on
+      jam,   // A JAM opcode
+  }
+  ```
+  After `brk` and `jam`, the PC is on the instruction that has ended the run.
+
+  ```zig
+  pub fn powerOff(
+      c64: *C64
+  ) void
+  ```
+  Turns the machine off. `call()`, `callWithLimit()` and `callSidTrace()` need the plain CPU: with a machine, an RTS does not end a run.
+
 ## Cpu
 The core component executing 6510 instructions, driving the virtual C64 system.
 
@@ -130,6 +196,7 @@ The core component executing 6510 instructions, driving the virtual C64 system.
   dbg_enabled: bool,         // Enables debug logging for CPU execution
   rti_exited: bool,          // True if a run ended at the KERNAL's interrupt exit ($EA31, $EA81); cleared by call()
   exit_reason: ExitReason,   // Why the last runStep() returned 0
+  machine: ?*Machine,        // Set by c64.powerOn(): memory accesses and interrupts are up to it
   ```
   
 - **Types**:
@@ -142,7 +209,7 @@ The core component executing 6510 instructions, driving the virtual C64 system.
       jam,  // A JAM opcode ($02, $12, ...): the PC stays on it, and every further runStep() returns 0
   }
   ```
-  Tells how a program ended. Set by every `runStep()`, so it is also valid after `run()`, `call()`, `callWithLimit()` and `callSidTrace()`.
+  Tells how a program ended. With a machine, only `brk` and `jam` end one. Set by every `runStep()`, so it is also valid after `run()`, `call()`, `callWithLimit()` and `callSidTrace()`.
 
   ```zig
   CpuFlags = struct {
@@ -661,6 +728,126 @@ The video timing component synchronizing CPU cycles with C64 raster behavior.
   ) void
   ```
   Prints the current VIC status, including raster line, sync flags, and frame count.
+
+## Machine
+A C64 that keeps running, with both CIAs, interrupts, bad lines and `$01` banking. It exists between `c64.powerOn()` and `c64.powerOff()`, as `c64.machine`. Reading its fields is fine at any time between two calls of `runUntil()`.
+
+- **Fields**:
+  ```zig
+  clock: u64,            // Cycles since powerOn(); a program starts at Machine.clock_start
+  cia1: Cia,             // Drives the IRQ
+  cia2: Cia,             // Drives the NMI
+  raster: Raster,        // Raster line, raster interrupt, bad lines
+  roms: Roms,            // What was given to powerOn()
+  sid: SidHooks,         // What was given to powerOn()
+  port: [2]u8,           // Direction and data register of the CPU's port ($00, $01)
+  color_ram: [0x400]u8,  // $D800-$DBFF
+  ```
+
+- **Types** (all of them also directly in `C64`, e.g., `C64.PowerOn`):
+  ```zig
+  PowerOn = struct {
+      roms: Roms = .{},
+      sid: SidHooks = .{},
+  }
+  ```
+  The options of `powerOn()`, everything has a default.
+
+  ```zig
+  Roms = struct {
+      kernal: ?*const [0x2000]u8 = null,
+      basic: ?*const [0x2000]u8 = null,
+      chargen: ?*const [0x1000]u8 = null,
+  }
+  ```
+  ROM images of your own. Without them, there is RAM instead of BASIC and the characters, and a stand-in for the KERNAL: the interrupt vectors, saving the registers, the jumps through `$0314`, `$0316` and `$0318`, the exits `$EA31`, `$EA34`, `$EA61`, `$EA7B`, `$EA7E`, `$EA81` and `$FEBC`, and the jiffy clock. Every other routine returns immediately; `GETIN` and `STOP` say that no key is pressed.
+
+  ```zig
+  SidHooks = struct {
+      ctx: ?*anyopaque = null,
+      write: ?*const fn (ctx: ?*anyopaque, cycle: u64, addr: u16, value: u8) void = null,
+      read: ?*const fn (ctx: ?*anyopaque, cycle: u64, addr: u16) u8 = null,
+  }
+  ```
+  Called for every access to `$D400`-`$D7FF` and `$DE00`-`$DFFF` while I/O is visible, with the raw address, so that a second and a third SID need nothing else. `cycle` is the one of the access itself, not of the instruction. Read-modify-write instructions (e.g., `INC $D404`) write twice, like on a real 6510. `c64.sid` keeps following the writes to `$D400`-`$D418`.  
+  Without a `read` hook, reads return the last value written, and 0 from `$D419` on.
+  - **Example**: a player that feeds a SID emulation
+    ```zig
+    fn onWrite(ctx: ?*anyopaque, cycle: u64, addr: u16, value: u8) void {
+        const player: *Player = @ptrCast(@alignCast(ctx.?));
+        player.clockSidTo(cycle); // your SID emulation catches up
+        player.writeSid(addr, value);
+    }
+
+    fn onRead(ctx: ?*anyopaque, cycle: u64, addr: u16) u8 {
+        const player: *Player = @ptrCast(@alignCast(ctx.?));
+        player.clockSidTo(cycle);
+        return player.readSid(addr); // $D41B, $D41C
+    }
+
+    c64.powerOn(.{ .sid = .{ .ctx = &player, .write = onWrite, .read = onRead } });
+    ```
+
+- **Functions**:
+  ```zig
+  pub fn look(
+      m: *const Machine,
+      addr: u16
+  ) u8
+  ```
+  What is visible at an address, RAM or ROM. It never touches the chips: where the CPU sees I/O, it returns the RAM below.
+
+- **Limits**: sprites take no cycles from the CPU, and there is no keyboard.
+
+## Cia
+The timers and interrupts of a CIA 6526, exact to the cycle. Without the TOD clock and the serial port, whose registers only store what is written.
+
+- **Fields**:
+  ```zig
+  a: Timer,        // Timer A
+  b: Timer,        // Timer B
+  icr_mask: u8,    // The interrupts that are enabled
+  icr_flags: u8,   // What has happened since the last read of $DC0D or $DD0D; bit 7: the interrupt line is active
+  ports: [4]u8,    // The data and direction registers of the ports
+  inputs: [2]u8,   // What is connected to the ports
+  clock: u64,      // All cycles before this one are done: a CIA only catches up when it matters
+  ```
+  ```zig
+  Timer = struct {
+      latch: u16,   // The start value
+      counter: u16, // The current value, as of `clock`
+      control: u8,  // CRA or CRB
+  }
+  ```
+
+- **Functions**:
+  ```zig
+  pub fn sync(
+      cia: *Cia,
+      now: u64
+  ) void
+  ```
+  Catches up to cycle `now`, usually `c64.machine.?.clock`.
+
+  ```zig
+  pub fn read(cia: *Cia, reg: u4, now: u64) u8
+  pub fn write(cia: *Cia, reg: u4, value: u8, now: u64) void
+  ```
+  What the CPU does. Reading has effects: register 13 clears the interrupt flags.
+
+## Raster
+What a program sees of the VIC's timing while a machine is on. (`Vic` does this job for the plain CPU. During `runUntil()`, its `rasterline` and `frame_ctr` follow the machine.)
+
+- **Fields**:
+  ```zig
+  line: u16,        // The current raster line
+  line_start: u64,  // Its first cycle
+  frame: u64,       // Frames since powerOn()
+  lines: u16,       // Lines per frame: 312 (PAL), 263 (NTSC)
+  line_cycles: u8,  // Cycles per line: 63 (PAL), 65 (NTSC)
+  regs: [0x40]u8,   // What was written to $D000-$D03F
+  irq_flags: u8,    // $D019
+  ```
 
 ## Asm
 The assembly metadata decoder and disassembler, providing detailed instruction analysis.

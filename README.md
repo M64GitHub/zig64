@@ -16,7 +16,19 @@ This project **sparked from a passion for Commodore 64 SID music**, aiming to re
 
 ## Key Features
 - **Cycle-Accurate 6510 CPU Emulation**  
-  Implements all documented MOS 6502/6510 instructions and addressing modes with exact timing and behavior, ensuring faithful program execution down to the cycle.
+  Implements all 256 opcodes of the MOS 6510 with exact timing and behavior, the undocumented ones included (e.g., `LAX`, `SAX`, `DCP`, `SBX`), ensuring faithful program execution down to the cycle.
+
+- **A Machine That Keeps Running, With Real Interrupts**  
+  `c64.powerOn()` turns the core into a C64 with both CIAs, IRQ and NMI, raster interrupts, bad lines and `$01` banking. It plays RSID tunes: digi samples on NMI timers, raster splits, and players that never return from init. No ROM needed, a small stand-in for the KERNAL's interrupt handling is built in.
+
+- **SID Access With the Exact Cycle**  
+  Hooks report every read and write of a SID register together with the cycle it happens in, ready to drive a SID emulation like reSID. They see the raw address, so 2SID and 3SID tunes work, too.
+
+- **Checked Against VICE**  
+  CPU, CIA, interrupt and bad line timing are compared with VICE by random programs, register by register and cycle by cycle. In a test set of RSID tunes from HVSC, 31 write every SID register in exactly the same cycle as in VICE's cycle-exact `x64sc`, up to 90,000 writes in 8 seconds.
+
+- **Know Why a Program Ended**  
+  `cpu.exit_reason` tells a normal return from an interrupt exit, a `BRK` or a crash on a `JAM` opcode.
 
 - **Video Synchronization**  
   Aligns CPU cycles with PAL and NTSC video timings, featuring full raster beam emulation and precise bad line handling for authentic raster interrupt behavior.
@@ -107,6 +119,9 @@ This emulator is structured as a set of modular components, forming the foundati
 - `Ram64k`: Manages 64KB of memory.
 - `Vic`: Controls video timing.
 - `Sid`: Holds register values and tracks register writes.
+- `Machine`: The C64 that keeps running after `c64.powerOn()`: memory banking, I/O and interrupts.
+- `Cia`: Timers and interrupts of the two CIA chips of a `Machine`.
+- `Raster`: Raster line, raster interrupt and bad lines of a `Machine`.
 - `Asm`: Provides assembly metadata decoding and disassembly.
 
 Each component features its own `dbg_enabled` flag-e.g., `c64.dbg_enabled` for emulator logs, `cpu.dbg_enabled` for execution details-enabling targeted debugging. The `Cpu` powers the system, running code and tracking SID register writes, while `Vic` ensures cycle-accurate timing.  
@@ -127,6 +142,15 @@ The `Cpu` struct drives the emulator as the 6502 execution core, fetching instru
 - **Timing Sync**: Tracks cycles since vsync/hsync (`cycles_since_vsync`, `cycles_since_hsync`) and delegates raster beam emulation to `Vic.emulateD012()`, which adjusts these counters for events like bad lines.
 - **Debugging**: When `dbg_enabled` is true, `printStatus()` and `printTrace()` provide snapshots of registers, flags, and disassembled instructions (via `Asm`), making execution transparent.
 - **Flexibility**: Supports resets (`reset()`, with or without clearing the memory), manual memory writes (`writeMem()`), and stack operations (`pushW()`, `popW()`), offering full control for emulation and testing.
+
+**Machine: A C64 With Interrupts**  
+There are two ways to run a program. `call()`, `callSidTrace()`, `run()` and `runStep()` run it on a plain CPU: fast, simple, and all that a PSID tune's play routine needs. `powerOn()` turns on a `Machine` instead, for programs that live from interrupts, and for those that never return. Until then, none of this has any effect.
+
+- **Running**: `start()` sets the entry point, and `runUntil()` runs up to a cycle. The cycle is absolute, so playing in steps of a buffer or a frame does not drift. If the routine returns, the CPU idles with interrupts on, as in a SID player.
+- **Interrupts**: CIA 1 and the raster interrupt drive the IRQ, CIA 2 drives the NMI. Tricks that depend on the exact cycle work, such as acknowledging an NMI with an `RTI` in `$DD0C`.
+- **Timing**: The VIC takes cycles in bad lines, depending on `$D011`, and the CPU goes on as long as it only writes. Sprites do not take cycles yet.
+- **Memory**: `$01` decides whether the CPU sees RAM, ROM or I/O. `c64.mem.data` is always the RAM. Bring your own KERNAL, BASIC or character ROM with `powerOn()`, or go without.
+- **Not there yet**: the TOD clocks and serial ports of the CIAs, and the keyboard.
 
 **Ram64k: System RAM**  
 `Ram64k` acts as the central memory pool, accepting writes from `C64.loadPrg()` and `Cpu.writeByte()`. It feeds instruction data to `Cpu` and register values to `Vic` and `Sid`, ensuring system-wide consistency.
@@ -192,6 +216,51 @@ defer c64.deinit(allocator);
 try C64.Asm.disassembleForward(&c64.mem.data, 0xC000, 5);
 ```
 Disassembles five instructions starting at address `$C000`.
+
+### Running a Program With Interrupts
+```zig
+const std = @import("std");
+const C64 = @import("zig64");
+
+// Called for every write to a SID, with the cycle it happens in
+fn onSidWrite(_: ?*anyopaque, cycle: u64, addr: u16, value: u8) void {
+    std.debug.print("cycle {d:>6}: ${X:0>4} = {X:0>2}\n", .{ cycle, addr, value });
+}
+
+pub fn main() !void {
+    const allocator = std.heap.page_allocator;
+    const c64 = try C64.init(allocator, .pal, 0);
+    defer c64.deinit(allocator);
+
+    c64.powerOn(.{ .sid = .{ .write = onSidWrite } });
+
+    // init: let $0314 point to the handler at $1010, and return
+    c64.cpu.writeMem(&.{
+        0x78, //                   SEI
+        0xA9, 0x10, //             LDA #$10
+        0x8D, 0x14, 0x03, //       STA $0314
+        0x8D, 0x15, 0x03, //       STA $0315
+        0x60, //                   RTS
+    }, 0x1000);
+    // the handler: 60 times per second, called by CIA 1
+    c64.cpu.writeMem(&.{
+        0xEE, 0x00, 0xD4, //       INC $D400
+        0x4C, 0x31, 0xEA, //       JMP $EA31
+    }, 0x1010);
+
+    c64.start(0x1000, 0);
+
+    // ten frames
+    const begin = c64.machine.?.clock;
+    for (1..11) |frame| {
+        switch (c64.runUntil(begin + frame * C64.Vic.Timing.cyclesVsyncPal)) {
+            .cycle => {},
+            .brk, .jam => return error.ProgramCrashed,
+        }
+    }
+}
+```
+Runs a small interrupt player for ten frames and prints its SID writes. `INC` writes twice, like on a real 6510: first the old value, then the new one.
 
 ### Detecting SID Volume Changes
 ```zig

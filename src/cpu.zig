@@ -4,6 +4,7 @@ const Ram64k = @import("mem.zig");
 const Sid = @import("sid.zig");
 const Vic = @import("vic.zig");
 const Asm = @import("asm.zig");
+const Machine = @import("machine.zig");
 
 pub const Cpu = @This();
 
@@ -23,6 +24,8 @@ vic: *Vic,
 dbg_enabled: bool,
 rti_exited: bool,
 exit_reason: ExitReason,
+/// Set while a machine is on (`c64.powerOn()`): memory accesses and interrupts are up to it.
+machine: ?*Machine = null,
 
 /// Why the last `runStep()` returned 0.
 pub const ExitReason = enum {
@@ -240,9 +243,44 @@ pub fn readWordZP(cpu: *Cpu, addr: u8) u16 {
 
 /// A read an instruction makes: one cycle (`readByte` alone takes no time, for programs that look into memory).
 fn loadByte(cpu: *Cpu, addr: u16) u8 {
-    const val = cpu.readByte(addr);
+    cpu.stall();
+    const val = if (cpu.machine) |m| m.load(addr) else cpu.readByte(addr);
     cpu.cycles_executed +%= 1;
     return val;
+}
+
+/// The read of an instruction that writes the same address afterwards. The CPU uses the cycle between the two to write
+/// the old value back; whoever does the operation counts it.
+fn loadToModify(cpu: *Cpu, addr: u16) u8 {
+    const val = cpu.loadByte(addr);
+    if (cpu.machine) |m| m.store(addr, val);
+    return val;
+}
+
+/// A cycle in which the CPU reads something it does not need.
+fn idle(cpu: *Cpu) void {
+    cpu.stall();
+    cpu.cycles_executed +%= 1;
+}
+
+/// The same in the second cycle of instructions without an operand: it reads the byte after the opcode. (Programs put an
+/// RTI into $DD0C and jump to it, this read acknowledges the NMI then.)
+fn idleAtPc(cpu: *Cpu) void {
+    cpu.stall();
+    if (cpu.machine) |m| _ = m.load(cpu.pc);
+    cpu.cycles_executed +%= 1;
+}
+
+/// The same, where it matters what it reads: indexed addressing reads before the high byte of the address is right.
+fn idleAt(cpu: *Cpu, base: u16, addr: u16) void {
+    cpu.stall();
+    if (cpu.machine) |m| _ = m.load((base & 0xFF00) | (addr & 0x00FF));
+    cpu.cycles_executed +%= 1;
+}
+
+/// Before every read: the VIC may have the bus.
+fn stall(cpu: *Cpu) void {
+    if (cpu.machine) |m| m.wait();
 }
 
 fn loadWord(cpu: *Cpu, addr: u16) u16 {
@@ -258,6 +296,11 @@ fn loadWordZP(cpu: *Cpu, addr: u8) u16 {
 }
 
 pub fn writeByte(cpu: *Cpu, val: u8, addr: u16) void {
+    if (cpu.machine) |m| {
+        m.store(addr, val);
+        cpu.cycles_executed +%= 1;
+        return;
+    }
     const sid_base = cpu.sid.base_address;
     // check sid reg writes
     if ((addr >= sid_base) and (addr < (sid_base + 25))) {
@@ -338,40 +381,37 @@ fn fetchByte(cpu: *Cpu) i8 {
 }
 
 fn fetchUByte(cpu: *Cpu) u8 {
-    const data: u8 = cpu.mem.data[cpu.pc];
+    cpu.stall();
+    const data: u8 = if (cpu.machine) |m| m.load(cpu.pc) else cpu.mem.data[cpu.pc];
     cpu.pc +%= 1;
     cpu.cycles_executed +%= 1;
     return data;
 }
 
 fn fetchWord(cpu: *Cpu) u16 {
-    var data: u16 = cpu.mem.data[cpu.pc];
-    cpu.pc +%= 1;
-    data |= @as(u16, cpu.mem.data[cpu.pc]) << 8;
-    cpu.pc +%= 1;
-    cpu.cycles_executed +%= 2;
-    return data;
+    const lo: u16 = cpu.fetchUByte();
+    return lo | @as(u16, cpu.fetchUByte()) << 8;
 }
 
 fn spToAddr(cpu: *Cpu) u16 {
     return @as(u16, cpu.sp) | 0x100;
 }
 
-fn pushB(cpu: *Cpu, val: u8) void {
-    const sp_word: u16 = spToAddr(cpu);
-    cpu.mem.data[sp_word] = val;
-    cpu.cycles_executed +%= 1;
+fn push(cpu: *Cpu, val: u8) void {
+    cpu.mem.data[spToAddr(cpu)] = val;
     cpu.sp -%= 1;
     cpu.cycles_executed +%= 1;
 }
 
+fn pushB(cpu: *Cpu, val: u8) void {
+    cpu.idleAtPc();
+    cpu.push(val);
+}
+
 fn popB(cpu: *Cpu) u8 {
     cpu.sp +%= 1;
-    cpu.cycles_executed +%= 1;
-    const sp_word: u16 = spToAddr(cpu);
-    const val: u8 = cpu.mem.data[sp_word];
-    cpu.cycles_executed +%= 1;
-    return val;
+    cpu.idle();
+    return cpu.loadByte(spToAddr(cpu));
 }
 
 pub fn pushW(cpu: *Cpu, val: u16) void {
@@ -425,9 +465,11 @@ pub fn branch(cpu: *Cpu, t1: u8, t2: u8) void {
         s_pc += @as(i32, offs);
         const u_pc = @as(u32, @bitCast(s_pc));
         cpu.pc = @as(u16, @truncate(u_pc));
-        cpu.cycles_executed +%= 1;
+        cpu.idle();
         if ((u_pc >> 8) != (old_pc >> 8)) {
-            cpu.cycles_executed +%= 1;
+            cpu.idle();
+        } else if (cpu.machine) |m| {
+            m.late = 1 + m.halted;
         }
     }
 }
@@ -532,14 +574,14 @@ fn addrZp(cpu: *Cpu) u16 {
 fn addrZpX(cpu: *Cpu) u16 {
     var zp_addr: u8 = fetchUByte(cpu);
     zp_addr +%= cpu.x;
-    cpu.cycles_executed +%= 1;
+    cpu.idle();
     return @as(u16, zp_addr);
 }
 
 fn addrZpY(cpu: *Cpu) u16 {
     var zp_addr: u8 = fetchUByte(cpu);
     zp_addr +%= cpu.y;
-    cpu.cycles_executed +%= 1;
+    cpu.idle();
     return @as(u16, zp_addr);
 }
 
@@ -553,7 +595,7 @@ fn addrAbsX(cpu: *Cpu) u16 {
     const abs_addr_x: u16 = abs_addr +% cpu.x;
     const pg_boundary: u16 = (abs_addr ^ abs_addr_x) >> 8;
     if (pg_boundary != 0) {
-        cpu.cycles_executed +%= 1;
+        cpu.idleAt(abs_addr, abs_addr_x);
     }
     return abs_addr_x;
 }
@@ -561,7 +603,7 @@ fn addrAbsX(cpu: *Cpu) u16 {
 fn addrAbsX5(cpu: *Cpu) u16 {
     const abs_addr: u16 = fetchWord(cpu);
     const abs_addr_x: u16 = abs_addr +% cpu.x;
-    cpu.cycles_executed +%= 1; // always: the CPU reads before it writes, page crossed or not
+    cpu.idleAt(abs_addr, abs_addr_x); // always: the CPU reads before it writes, page crossed or not
     return abs_addr_x;
 }
 
@@ -570,7 +612,7 @@ fn addrAbsY(cpu: *Cpu) u16 {
     const abs_addr_y: u16 = abs_addr +% cpu.y; // Wrapping addition
     const pg_boundary: u16 = (abs_addr ^ abs_addr_y) >> 8;
     if (pg_boundary != 0) {
-        cpu.cycles_executed +%= 1;
+        cpu.idleAt(abs_addr, abs_addr_y);
     }
     return abs_addr_y;
 }
@@ -578,7 +620,7 @@ fn addrAbsY(cpu: *Cpu) u16 {
 fn addrIndX(cpu: *Cpu) u16 {
     var zp_addr: u8 = fetchUByte(cpu);
     zp_addr +%= cpu.x;
-    cpu.cycles_executed +%= 1;
+    cpu.idle();
     return cpu.loadWordZP(zp_addr);
 }
 
@@ -588,7 +630,7 @@ fn addrIndY(cpu: *Cpu) u16 {
     const eff_addr_y: u16 = eff_addr +% cpu.y;
     const pg_boundary: u16 = (eff_addr ^ eff_addr_y) >> 8;
     if (pg_boundary != 0) {
-        cpu.cycles_executed +%= 1;
+        cpu.idleAt(eff_addr, eff_addr_y);
     }
     return eff_addr_y;
 }
@@ -596,7 +638,7 @@ fn addrIndY(cpu: *Cpu) u16 {
 fn addrAbsY5(cpu: *Cpu) u16 {
     const abs_addr: u16 = fetchWord(cpu);
     const abs_addr_y: u16 = abs_addr +% cpu.y;
-    cpu.cycles_executed +%= 1; // always: the CPU reads before it writes, page crossed or not
+    cpu.idleAt(abs_addr, abs_addr_y); // always: the CPU reads before it writes, page crossed or not
     return abs_addr_y;
 }
 
@@ -604,7 +646,7 @@ fn addrIndY6(cpu: *Cpu) u16 {
     const zp_addr: u8 = fetchUByte(cpu);
     const eff_addr: u16 = cpu.loadWordZP(zp_addr);
     const eff_addr_y: u16 = eff_addr +% cpu.y;
-    cpu.cycles_executed +%= 1; // always: the CPU reads before it writes, page crossed or not
+    cpu.idleAt(eff_addr, eff_addr_y); // always: the CPU reads before it writes, page crossed or not
     return eff_addr_y;
 }
 
@@ -622,41 +664,41 @@ fn cmpReg(cpu: *Cpu, op: u8, reg_val: u8) void {
 // (`asl()`, `rol()`, `lsr()` and `ror()` count the cycle between the read and the write)
 
 fn slo(cpu: *Cpu, addr: u16) void {
-    const val = cpu.asl(cpu.loadByte(addr));
+    const val = cpu.asl(cpu.loadToModify(addr));
     cpu.writeByte(val, addr);
     cpu.a |= val;
     cpu.updateFlags(cpu.a);
 }
 
 fn rla(cpu: *Cpu, addr: u16) void {
-    const val = cpu.rol(cpu.loadByte(addr));
+    const val = cpu.rol(cpu.loadToModify(addr));
     cpu.writeByte(val, addr);
     cpu.a &= val;
     cpu.updateFlags(cpu.a);
 }
 
 fn sre(cpu: *Cpu, addr: u16) void {
-    const val = cpu.lsr(cpu.loadByte(addr));
+    const val = cpu.lsr(cpu.loadToModify(addr));
     cpu.writeByte(val, addr);
     cpu.a ^= val;
     cpu.updateFlags(cpu.a);
 }
 
 fn rra(cpu: *Cpu, addr: u16) void {
-    const val = cpu.ror(cpu.loadByte(addr));
+    const val = cpu.ror(cpu.loadToModify(addr));
     cpu.writeByte(val, addr);
     cpu.adc(val); // with the carry from the ROR
 }
 
 fn dcp(cpu: *Cpu, addr: u16) void {
-    const val = cpu.loadByte(addr) -% 1;
+    const val = cpu.loadToModify(addr) -% 1;
     cpu.cycles_executed +%= 1;
     cpu.writeByte(val, addr);
     cpu.cmpReg(val, cpu.a);
 }
 
 fn isc(cpu: *Cpu, addr: u16) void {
-    const val = cpu.loadByte(addr) +% 1;
+    const val = cpu.loadToModify(addr) +% 1;
     cpu.cycles_executed +%= 1;
     cpu.writeByte(val, addr);
     cpu.sbc(val);
@@ -721,7 +763,7 @@ fn storeAndHigh(cpu: *Cpu, val: u8, base: u16, index: u8) void {
     const res: u8 = val & (@as(u8, @truncate(base >> 8)) +% 1);
     var addr: u16 = base +% index;
     if ((addr ^ base) >> 8 != 0) addr = @as(u16, res) << 8 | (addr & 0xFF);
-    cpu.cycles_executed +%= 1; // always, as in every indexed store
+    cpu.idleAt(base, base +% index); // always, as in every indexed store
     cpu.writeByte(res, addr);
 }
 
@@ -731,6 +773,38 @@ fn exit(cpu: *Cpu, reason: ExitReason, cycles_before: u32) u8 {
     cpu.cycles_last_step =
         @as(u8, @truncate(cpu.cycles_executed -% cycles_before));
     return 0;
+}
+
+// -- with a machine
+
+fn endStep(cpu: *Cpu, m: *Machine, irq_masked: bool, cycles_before: u32) u8 {
+    m.irq_masked = irq_masked;
+    m.clock = m.now();
+    cpu.cycles_last_step =
+        @as(u8, @truncate(cpu.cycles_executed -% cycles_before));
+    return cpu.cycles_last_step;
+}
+
+fn enterInterrupt(cpu: *Cpu, m: *Machine, vector: u16) void {
+    cpu.idleAtPc();
+    cpu.idleAtPc();
+    cpu.pushW(cpu.pc);
+    cpu.flagsToPS();
+    cpu.push((cpu.status | @intFromEnum(FlagBit.unused)) & ~@intFromEnum(FlagBit.brk));
+    cpu.flags.i = 1;
+    // an NMI that comes in the meantime takes the IRQ's place, the IRQ has to wait for the next chance
+    cpu.pc = cpu.loadWord(if (m.nmiTakesOver()) 0xFFFA else vector);
+    m.entered = true;
+}
+
+/// The program that has called the tune: 7 cycles on the way out, CLI, then a JMP to itself.
+fn idleLoop(cpu: *Cpu) void {
+    if (cpu.pc == Machine.idle_enter) {
+        for (0..7 + 2) |_| cpu.idle();
+        cpu.flags.i = 0;
+        cpu.pc = Machine.idle_loop;
+    }
+    for (0..3) |_| cpu.idle();
 }
 
 /// Executes one instruction and returns its cycles, or 0 when the program ends: `exit_reason` tells why.
@@ -751,6 +825,19 @@ pub fn runStep(cpu: *Cpu) u8 {
     }
 
     const cycles_now: u32 = cpu.cycles_executed;
+    const i_before = cpu.flags.i;
+    if (cpu.machine) |m| {
+        const vector = m.interrupt();
+        m.late = 0;
+        if (vector) |v| {
+            cpu.enterInterrupt(m, v);
+            return cpu.endStep(m, true, cycles_now);
+        }
+        if (cpu.pc <= Machine.idle_loop) {
+            cpu.idleLoop();
+            return cpu.endStep(m, false, cycles_now);
+        }
+    }
     const opcode: u8 = fetchUByte(cpu);
     cpu.opcode_last = opcode;
 
@@ -991,11 +1078,12 @@ pub fn runStep(cpu: *Cpu) u8 {
         },
 
         Asm.jsr.opcode => {
-            const jsr_addr: u16 = fetchWord(cpu);
-            const ret_addr = cpu.pc - 1;
+            const lo: u16 = fetchUByte(cpu);
+            const ret_addr = cpu.pc;
+            cpu.idle();
             cpu.pushW(ret_addr);
+            const jsr_addr: u16 = lo | @as(u16, fetchUByte(cpu)) << 8;
             cpu.pc = jsr_addr;
-            cpu.cycles_executed +%= 1; // Matches 6 cycles with fetch and push
             if (cpu.dbg_enabled) {
                 std.debug.print("[cpu] JSR {X:0>4}, return to {X:0>4}\n", .{
                     jsr_addr,
@@ -1005,19 +1093,21 @@ pub fn runStep(cpu: *Cpu) u8 {
         },
 
         Asm.rts.opcode => {
-            if (cpu.sp == 0xFF) {
+            if (cpu.sp == 0xFF and cpu.machine == null) {
                 if (cpu.dbg_enabled) {
                     std.debug.print("[cpu] RTS EXIT!\n", .{});
                 }
                 return cpu.exit(.rts, cycles_now);
             }
 
-            const ret_addr: u16 = popW(cpu);
-            cpu.pc = ret_addr + 1;
-            cpu.cycles_executed +%= 3; // the read after the opcode, the stack pointer, the PC + 1
+            cpu.idleAtPc();
+            cpu.idle(); // the stack pointer is not right yet
+            cpu.pc = popW(cpu);
+            cpu.idleAtPc(); // the PC is not right yet
+            cpu.pc +%= 1;
             if (cpu.dbg_enabled) {
                 std.debug.print("[cpu] RTS to {X:0>4}\n", .{
-                    ret_addr + 1,
+                    cpu.pc,
                 });
             }
         },
@@ -1040,71 +1130,71 @@ pub fn runStep(cpu: *Cpu) u8 {
 
         Asm.tsx.opcode => {
             cpu.x = cpu.sp;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.updateFlags(cpu.x);
         },
         Asm.txs.opcode => {
             cpu.sp = cpu.x;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
         },
         Asm.pha.opcode => {
             cpu.pushB(cpu.a);
         },
         Asm.pla.opcode => {
+            cpu.idleAtPc();
             cpu.a = popB(cpu);
             cpu.updateFlags(cpu.a);
-            cpu.cycles_executed +%= 1;
         },
         Asm.php.opcode => {
             pushPs(cpu);
         },
         Asm.plp.opcode => {
+            cpu.idleAtPc();
             popPs(cpu);
-            cpu.cycles_executed +%= 1;
         },
         Asm.tax.opcode => {
             cpu.x = cpu.a;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.updateFlags(cpu.x);
         },
         Asm.tay.opcode => {
             cpu.y = cpu.a;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.updateFlags(cpu.y);
         },
         Asm.txa.opcode => {
             cpu.a = cpu.x;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.updateFlags(cpu.a);
         },
         Asm.tya.opcode => {
             cpu.a = cpu.y;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.updateFlags(cpu.a);
         },
         Asm.inx.opcode => {
             cpu.x +%= 1;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.updateFlags(cpu.x);
         },
         Asm.iny.opcode => {
             cpu.y +%= 1;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.updateFlags(cpu.y);
         },
         Asm.dex.opcode => {
             cpu.x -%= 1;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.updateFlags(cpu.x);
         },
         Asm.dey.opcode => {
             cpu.y -%= 1;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.updateFlags(cpu.y);
         },
         Asm.dec_zp.opcode => {
             const addr: u16 = addrZp(cpu);
-            var val: u8 = cpu.loadByte(addr);
+            var val: u8 = cpu.loadToModify(addr);
             val -%= 1;
             cpu.cycles_executed +%= 1;
             cpu.writeByte(val, addr);
@@ -1112,7 +1202,7 @@ pub fn runStep(cpu: *Cpu) u8 {
         },
         Asm.dec_zpx.opcode => {
             const addr: u16 = addrZpX(cpu);
-            var val: u8 = cpu.loadByte(addr);
+            var val: u8 = cpu.loadToModify(addr);
             val -%= 1;
             cpu.cycles_executed +%= 1;
             cpu.writeByte(val, addr);
@@ -1120,7 +1210,7 @@ pub fn runStep(cpu: *Cpu) u8 {
         },
         Asm.dec_abs.opcode => {
             const addr: u16 = addrAbs(cpu);
-            var val: u8 = cpu.loadByte(addr);
+            var val: u8 = cpu.loadToModify(addr);
             val -%= 1;
             cpu.cycles_executed +%= 1;
             cpu.writeByte(val, addr);
@@ -1128,7 +1218,7 @@ pub fn runStep(cpu: *Cpu) u8 {
         },
         Asm.dec_absx.opcode => {
             const addr: u16 = addrAbsX5(cpu);
-            var val: u8 = cpu.loadByte(addr);
+            var val: u8 = cpu.loadToModify(addr);
             val -%= 1;
             cpu.cycles_executed +%= 1;
             cpu.writeByte(val, addr);
@@ -1136,7 +1226,7 @@ pub fn runStep(cpu: *Cpu) u8 {
         },
         Asm.inc_zp.opcode => {
             const addr: u16 = addrZp(cpu);
-            var val: u8 = cpu.loadByte(addr);
+            var val: u8 = cpu.loadToModify(addr);
             val +%= 1;
             cpu.cycles_executed +%= 1;
             cpu.writeByte(val, addr);
@@ -1144,7 +1234,7 @@ pub fn runStep(cpu: *Cpu) u8 {
         },
         Asm.inc_zpx.opcode => {
             const addr: u16 = addrZpX(cpu);
-            var val: u8 = cpu.loadByte(addr);
+            var val: u8 = cpu.loadToModify(addr);
             val +%= 1;
             cpu.cycles_executed +%= 1;
             cpu.writeByte(val, addr);
@@ -1152,7 +1242,7 @@ pub fn runStep(cpu: *Cpu) u8 {
         },
         Asm.inc_abs.opcode => {
             const addr: u16 = addrAbs(cpu);
-            var val: u8 = cpu.loadByte(addr);
+            var val: u8 = cpu.loadToModify(addr);
             val +%= 1;
             cpu.cycles_executed +%= 1;
             cpu.writeByte(val, addr);
@@ -1160,7 +1250,7 @@ pub fn runStep(cpu: *Cpu) u8 {
         },
         Asm.inc_absx.opcode => {
             const addr: u16 = addrAbsX5(cpu);
-            var val: u8 = cpu.loadByte(addr);
+            var val: u8 = cpu.loadToModify(addr);
             val +%= 1;
             cpu.cycles_executed +%= 1;
             cpu.writeByte(val, addr);
@@ -1192,41 +1282,41 @@ pub fn runStep(cpu: *Cpu) u8 {
         },
         Asm.clc.opcode => {
             cpu.flags.c = 0;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.flagsToPS();
         },
         Asm.sec.opcode => {
             cpu.flags.c = 1;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.flagsToPS();
         },
         Asm.cld.opcode => {
             cpu.flags.d = 0;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.flagsToPS();
         },
         Asm.sed.opcode => {
             cpu.flags.d = 1;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.flagsToPS();
         },
         Asm.cli.opcode => {
             cpu.flags.i = 0;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.flagsToPS();
         },
         Asm.sei.opcode => {
             cpu.flags.i = 1;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.flagsToPS();
         },
         Asm.clv.opcode => {
             cpu.flags.v = 0;
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
             cpu.flagsToPS();
         },
         Asm.nop.opcode => {
-            cpu.cycles_executed +%= 1;
+            cpu.idleAtPc();
         },
         Asm.adc_abs.opcode => {
             const addr: u16 = addrAbs(cpu);
@@ -1374,125 +1464,140 @@ pub fn runStep(cpu: *Cpu) u8 {
             cpu.cmpReg(op, cpu.a);
         },
         Asm.asl_a.opcode => {
+            cpu.stall();
+            if (cpu.machine) |m| _ = m.load(cpu.pc);
             cpu.a = cpu.asl(cpu.a);
         },
         Asm.asl_zp.opcode => {
             const addr: u16 = addrZp(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.asl(op);
             cpu.writeByte(res, addr);
         },
         Asm.asl_zpx.opcode => {
             const addr: u16 = addrZpX(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.asl(op);
             cpu.writeByte(res, addr);
         },
         Asm.asl_abs.opcode => {
             const addr: u16 = addrAbs(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.asl(op);
             cpu.writeByte(res, addr);
         },
         Asm.asl_absx.opcode => {
             const addr: u16 = addrAbsX5(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.asl(op);
             cpu.writeByte(res, addr);
         },
         Asm.lsr_a.opcode => {
+            cpu.stall();
+            if (cpu.machine) |m| _ = m.load(cpu.pc);
             cpu.a = cpu.lsr(cpu.a);
         },
         Asm.lsr_zp.opcode => {
             const addr: u16 = addrZp(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.lsr(op);
             cpu.writeByte(res, addr);
         },
         Asm.lsr_zpx.opcode => {
             const addr: u16 = addrZpX(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.lsr(op);
             cpu.writeByte(res, addr);
         },
         Asm.lsr_abs.opcode => {
             const addr: u16 = addrAbs(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.lsr(op);
             cpu.writeByte(res, addr);
         },
         Asm.lsr_absx.opcode => {
             const addr: u16 = addrAbsX5(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.lsr(op);
             cpu.writeByte(res, addr);
         },
         Asm.rol_a.opcode => {
+            cpu.stall();
+            if (cpu.machine) |m| _ = m.load(cpu.pc);
             cpu.a = cpu.rol(cpu.a);
         },
         Asm.rol_zp.opcode => {
             const addr: u16 = addrZp(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.rol(op);
             cpu.writeByte(res, addr);
         },
         Asm.rol_zpx.opcode => {
             const addr: u16 = addrZpX(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.rol(op);
             cpu.writeByte(res, addr);
         },
         Asm.rol_abs.opcode => {
             const addr: u16 = addrAbs(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.rol(op);
             cpu.writeByte(res, addr);
         },
         Asm.rol_absx.opcode => {
             const addr: u16 = addrAbsX5(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.rol(op);
             cpu.writeByte(res, addr);
         },
         Asm.ror_a.opcode => {
+            cpu.stall();
+            if (cpu.machine) |m| _ = m.load(cpu.pc);
             cpu.a = cpu.ror(cpu.a);
         },
         Asm.ror_zp.opcode => {
             const addr: u16 = addrZp(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.ror(op);
             cpu.writeByte(res, addr);
         },
         Asm.ror_zpx.opcode => {
             const addr: u16 = addrZpX(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.ror(op);
             cpu.writeByte(res, addr);
         },
         Asm.ror_abs.opcode => {
             const addr: u16 = addrAbs(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.ror(op);
             cpu.writeByte(res, addr);
         },
         Asm.ror_absx.opcode => {
             const addr: u16 = addrAbsX5(cpu);
-            const op: u8 = cpu.loadByte(addr);
+            const op: u8 = cpu.loadToModify(addr);
             const res: u8 = cpu.ror(op);
             cpu.writeByte(res, addr);
         },
         Asm.brk.opcode => {
-            cpu.pushW(cpu.pc + 1);
-            pushPs(cpu);
+            if (cpu.machine) |m| if (m.brkIsCrash()) {
+                cpu.pc -%= 1;
+                return cpu.exit(.brk, cycles_now);
+            };
+            cpu.idleAtPc();
+            cpu.pushW(cpu.pc +% 1);
+            cpu.flagsToPS();
+            cpu.push(cpu.status | @intFromEnum(FlagBit.brk) | @intFromEnum(FlagBit.unused));
             cpu.pc = cpu.loadWord(65534);
             cpu.flags.b = 1;
             cpu.flags.i = 1;
-            return cpu.exit(.brk, cycles_now);
+            const m = cpu.machine orelse return cpu.exit(.brk, cycles_now);
+            m.entered = true;
         },
         Asm.rti.opcode => {
+            cpu.idleAtPc();
             popPs(cpu);
             cpu.pc = popW(cpu);
-            cpu.cycles_executed +%= 1; // the read after the opcode
         },
         // -- undocumented instructions
         Asm.slo_zp.opcode => cpu.slo(addrZp(cpu)),
@@ -1590,7 +1695,7 @@ pub fn runStep(cpu: *Cpu) u8 {
         Asm.nop_7a.opcode,
         Asm.nop_da.opcode,
         Asm.nop_fa.opcode,
-        => cpu.cycles_executed +%= 1,
+        => cpu.idleAtPc(),
         Asm.nop_imm_80.opcode,
         Asm.nop_imm_82.opcode,
         Asm.nop_imm_89.opcode,
@@ -1636,6 +1741,17 @@ pub fn runStep(cpu: *Cpu) u8 {
             }
             return cpu.exit(.jam, cycles_now);
         },
+    }
+    if (cpu.machine) |m| {
+        // These three change the I flag when the CPU has already looked for the next interrupt. If the VIC holds up the
+        // last cycle of CLI, the CPU looks again. If it holds up SEI, only what the CPU had seen before counts.
+        const masked = switch (opcode) {
+            Asm.cli.opcode => if (m.halted != 0) 0 else i_before,
+            Asm.sei.opcode, Asm.plp.opcode => i_before,
+            else => cpu.flags.i,
+        };
+        m.irq_late = if (opcode == Asm.sei.opcode) m.halted else 0;
+        return cpu.endStep(m, masked == 1, cycles_now);
     }
     cpu.cycles_last_step =
         @as(u8, @truncate(cpu.cycles_executed -% cycles_now));

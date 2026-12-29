@@ -4,6 +4,10 @@ const Cpu = @import("zig64").Cpu;
 const C64 = @import("zig64");
 const vice_cases = @import("vice-cases.zig").cases;
 
+test {
+    _ = @import("test-machine.zig");
+}
+
 const gpa = std.heap.page_allocator;
 
 // Helper to reset CPU state

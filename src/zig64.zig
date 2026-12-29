@@ -6,6 +6,14 @@ pub const Ram64k = @import("mem.zig");
 pub const Sid = @import("sid.zig");
 pub const Vic = @import("vic.zig");
 pub const Asm = @import("asm.zig");
+pub const Cia = @import("cia.zig");
+pub const Raster = @import("raster.zig");
+pub const Machine = @import("machine.zig");
+pub const PowerOn = Machine.PowerOn;
+pub const Roms = Machine.Roms;
+pub const SidHooks = Machine.SidHooks;
+pub const Stop = Machine.Stop;
+const kernal = @import("kernal.zig");
 
 pub const C64 = @This();
 
@@ -15,6 +23,8 @@ vic: Vic,
 sid: Sid,
 resid: ?*opaque {}, // optional resid integration  TODO: tbd
 dbg_enabled: bool,
+/// null until `powerOn()`.
+machine: ?Machine,
 
 pub fn init(
     allocator: std.mem.Allocator,
@@ -29,6 +39,7 @@ pub fn init(
     c64.sid = Sid.init(Sid.std_base);
     c64.resid = null;
     c64.dbg_enabled = false;
+    c64.machine = null;
 
     // default startup value: BASIC ROM, KERNAL ROM, and I/O
     c64.mem.data[0x01] = 0x37;
@@ -37,6 +48,75 @@ pub fn init(
 
 pub fn deinit(c64: *C64, allocator: std.mem.Allocator) void {
     allocator.destroy(c64);
+}
+
+// -- a machine that keeps running, with real interrupts. Until powerOn(), none of this has any effect.
+
+/// Resets the RAM and puts all chips into the RSID environment of HVSC's SID_file_format.txt: $01 = $37, raster interrupt
+/// off, CIA 1 timer A at 60 Hz ($4025 PAL, $4295 NTSC) running with its IRQ active, all other timers $FFFF and stopped,
+/// $02A6 = 1 for PAL and 0 for NTSC. As in VICE, the volume is 15, and the raster compare value 0: the $137 of the
+/// document puts tunes that only write $D012 on the wrong line. Load the tune into `c64.mem.data` after this.
+pub fn powerOn(c64: *C64, options: PowerOn) void {
+    c64.machine = .init(&c64.cpu, c64.vic.model, options);
+    const m = &c64.machine.?;
+    c64.cpu.reset(false);
+    c64.cpu.machine = m;
+    c64.cpu.cycles_executed = @truncate(m.clock);
+
+    const mem = &c64.mem.data;
+    // RAM is never empty after power-on, and some tunes rely on it: from $0800 on, there is the pattern VICE uses
+    for (mem, 0..) |*byte, addr| byte.* = if (addr >= 0x0800 and addr & 0x80 == 0) 0xFF else 0;
+    mem[0x00] = 0x2F;
+    mem[0x01] = 0x37;
+    mem[0x02A6] = @intFromBool(c64.vic.model == .pal);
+    for ([_]u16{ kernal.irq_default, kernal.brk_default, kernal.nmi_default }, 0..) |address, i| {
+        std.mem.writeInt(u16, mem[0x0314 + 2 * i ..][0..2], address, .little);
+    }
+    c64.sid.registers = @splat(0);
+    c64.poke(c64.sid.base_address + 24, 0x0F);
+}
+
+/// Back to the plain CPU. call(), callWithLimit() and callSidTrace() need it: with a machine, a RTS does not end them.
+pub fn powerOff(c64: *C64) void {
+    c64.machine = null;
+    c64.cpu.machine = null;
+}
+
+/// Writes like a program does, to whatever $01 makes visible, but takes no time: to set up I/O registers between
+/// powerOn() and start(), e.g. the raster IRQ of a PSID.
+pub fn poke(c64: *C64, addr: u16, value: u8) void {
+    if (c64.machine) |*m| m.store(addr, value) else c64.mem.data[addr] = value;
+}
+
+/// Sets the PC and A, X, Y (the song number). If the routine returns, the CPU idles in an endless loop with interrupts
+/// on. Nothing runs yet.
+pub fn start(c64: *C64, address: u16, a: u8) void {
+    const cpu = &c64.cpu;
+    cpu.a = a;
+    cpu.x = a;
+    cpu.y = a;
+    cpu.sp = 0xFD;
+    std.mem.writeInt(u16, c64.mem.data[0x01FE..0x0200], Machine.idle_enter -% 1, .little);
+    cpu.status = 0x24;
+    cpu.psToFlags();
+    cpu.updateFlags(a);
+    cpu.pc = address;
+    if (c64.machine) |*m| m.irq_masked = true;
+}
+
+/// Runs until `machine.clock` reaches `cycle` (absolute, so that nothing drifts). It ends after a whole instruction: the
+/// clock can be a few cycles past `cycle`, the next call takes that into account.
+pub fn runUntil(c64: *C64, cycle: u64) Stop {
+    const m = &c64.machine.?;
+    defer {
+        m.raster.sync(m.clock);
+        c64.vic.rasterline = m.raster.line;
+        c64.vic.frame_ctr = @intCast(m.raster.frame);
+    }
+    while (m.clock < cycle) {
+        if (c64.cpu.runStep() == 0) return if (c64.cpu.exit_reason == .jam) .jam else .brk;
+    }
+    return .cycle;
 }
 
 pub fn call(c64: *C64, address: u16) void {
@@ -53,6 +133,7 @@ pub fn callWithLimit(
     address: u16,
     max_cycles: u32,
 ) bool {
+    std.debug.assert(c64.machine == null); // powerOff() first
     c64.cpu.status = 0x00;
     c64.cpu.psToFlags();
     c64.cpu.sp = 0xFF;
@@ -91,6 +172,7 @@ pub fn callSidTrace(
     address: u16,
     allocator: std.mem.Allocator,
 ) ![]Sid.RegisterChange {
+    std.debug.assert(c64.machine == null); // powerOff() first
     c64.cpu.status = 0x00;
     c64.cpu.psToFlags();
     c64.cpu.sp = 0xFF;
