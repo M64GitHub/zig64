@@ -1941,3 +1941,95 @@ test "SID $A7E6 to $D418" {
     _ = c64.cpu.runStep(); // JSR $A932
     // Add more steps if $D418 write is here
 }
+
+// ---- cycles: every documented instruction against the 6510's timing, with and without a page crossing
+
+/// Cycles of the 151 documented opcodes (0: not documented); an indexed read takes one more across a page, a branch
+/// one more when taken and another one across a page.
+const opcode_cycles = [256]u8{
+    // 0  1  2  3  4  5  6  7  8  9  A  B  C  D  E  F
+    7, 6, 0, 0, 0, 3, 5, 0, 3, 2, 2, 0, 0, 4, 6, 0, // 0
+    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0, // 1
+    6, 6, 0, 0, 3, 3, 5, 0, 4, 2, 2, 0, 4, 4, 6, 0, // 2
+    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0, // 3
+    6, 6, 0, 0, 0, 3, 5, 0, 3, 2, 2, 0, 3, 4, 6, 0, // 4
+    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0, // 5
+    6, 6, 0, 0, 0, 3, 5, 0, 4, 2, 2, 0, 5, 4, 6, 0, // 6
+    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0, // 7
+    0, 6, 0, 0, 3, 3, 3, 0, 2, 0, 2, 0, 4, 4, 4, 0, // 8
+    2, 6, 0, 0, 4, 4, 4, 0, 2, 5, 2, 0, 0, 5, 0, 0, // 9
+    2, 6, 2, 0, 3, 3, 3, 0, 2, 2, 2, 0, 4, 4, 4, 0, // A
+    2, 5, 0, 0, 4, 4, 4, 0, 2, 4, 2, 0, 4, 4, 4, 0, // B
+    2, 6, 0, 0, 3, 3, 5, 0, 2, 2, 2, 0, 4, 4, 6, 0, // C
+    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0, // D
+    2, 6, 0, 0, 3, 3, 5, 0, 2, 2, 2, 0, 4, 4, 6, 0, // E
+    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0, // F
+};
+
+const CycleCase = struct { crossed: bool = false, taken: bool = false };
+
+fn expectCycles(op: u8, case: CycleCase) !void {
+    const c64 = try C64.init(std.testing.allocator, C64.Vic.Model.pal, 0x1000);
+    defer c64.deinit(std.testing.allocator);
+    const mem = &c64.mem.data;
+    const branch = op & 0x1F == 0x10;
+    const pc: u16 = if (branch and case.crossed) 0x10F0 else 0x1000;
+    const index: u8 = if (case.crossed) 0x20 else 0x05;
+    c64.cpu.pc = pc;
+    c64.cpu.sp = 0xF0;
+    c64.cpu.x = index;
+    c64.cpu.y = index;
+    mem[pc] = op;
+    // the operand: $20F0 as an absolute address (+ index: the same page or the next), $F0 as one in the zero page
+    mem[pc + 1] = if (branch) 0x20 else 0xF0;
+    mem[pc + 2] = 0x20;
+    // the pointers of (zp),Y at $F0 and of (zp,X) at $F5 and $10: $20F0
+    for ([_]u16{ 0xF0, 0xF5, 0x10 }) |zp| {
+        mem[zp] = 0xF0;
+        mem[zp + 1] = 0x20;
+    }
+    if (branch) {
+        const flag: u1 = @intFromBool((op & 0x20 != 0) == case.taken);
+        switch (op >> 6) {
+            0 => c64.cpu.flags.n = flag,
+            1 => c64.cpu.flags.v = flag,
+            2 => c64.cpu.flags.c = flag,
+            else => c64.cpu.flags.z = flag,
+        }
+    }
+    // the reads that take a cycle more across a page: (zp),Y; abs,Y; abs,X (not the stores and read-modify-writes)
+    const indexed_read = switch (op & 0x1F) {
+        0x11, 0x19, 0x1D => op & 0xE0 != 0x80,
+        0x1C, 0x1E => op == 0xBC or op == 0xBE,
+        else => false,
+    };
+    var want: u32 = opcode_cycles[op];
+    if (indexed_read and case.crossed) want += 1;
+    if (branch and case.taken) want += if (case.crossed) 2 else 1;
+
+    const before = c64.cpu.cycles_executed;
+    _ = c64.cpu.runStep();
+    std.testing.expectEqual(want, c64.cpu.cycles_executed -% before) catch |err| {
+        std.debug.print("opcode ${X:0>2}, {any}\n", .{ op, case });
+        return err;
+    };
+}
+
+test "every documented instruction takes the 6510's cycles" {
+    for (opcode_cycles, 0..) |n, op| {
+        if (n == 0) continue;
+        for ([_]bool{ false, true }) |crossed| {
+            if (op & 0x1F == 0x10) try expectCycles(@intCast(op), .{ .crossed = crossed, .taken = true });
+            try expectCycles(@intCast(op), .{ .crossed = crossed });
+        }
+    }
+}
+
+test "looking into memory from outside takes no time" {
+    const c64 = try C64.init(std.testing.allocator, C64.Vic.Model.pal, 0x1000);
+    defer c64.deinit(std.testing.allocator);
+    const before = c64.cpu.cycles_executed;
+    _ = c64.cpu.readByte(0x2000);
+    _ = c64.cpu.readWord(0x2000);
+    try std.testing.expectEqual(before, c64.cpu.cycles_executed);
+}
