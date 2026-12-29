@@ -1,4 +1,4 @@
-pub const version = "0.5.0";
+pub const version = "0.7.0";
 const std = @import("std");
 
 pub const Cpu = @import("cpu.zig");
