@@ -21,8 +21,8 @@ den: bool = false,
 sprites: u8 = 0,
 sprite_bytes: [8]u6 = @splat(0),
 row_ends: u8 = 0xFF,
-/// How far the sprites are in this line, see `sync()`.
-stage: enum { rows, first_check, second_check, done } = .rows,
+/// What comes next in this line, see `sync()`.
+stage: enum { compare, rows, first_check, second_check, done } = .rows,
 irq_flags: u8 = 0, // $D019, bits 0-3
 irq: IrqLine = .{},
 /// Nothing happens before this cycle: no new line, no cycle taken from the CPU.
@@ -66,6 +66,12 @@ pub fn sync(r: *Raster, now: u64) void {
     while (true) {
         const cycle = now - r.line_start;
         switch (r.stage) {
+            .compare => {
+                const late = @intFromBool(r.line == 0); // line 0 is one cycle late
+                if (cycle < late) break;
+                if (r.line == r.compareLine()) r.trigger(r.line_start + late);
+                r.stage = .rows;
+            },
             .rows => {
                 if (cycle < row_cycle) break;
                 r.endRows();
@@ -86,7 +92,7 @@ pub fn sync(r: *Raster, now: u64) void {
             .done => {
                 if (cycle < r.line_cycles) break;
                 r.nextLine();
-                r.stage = .rows;
+                r.stage = .compare;
             },
         }
     }
@@ -102,8 +108,6 @@ fn nextLine(r: *Raster) void {
         r.den = false;
     }
     if (r.line == first_bad_line and r.regs[0x11] & 0x10 != 0) r.den = true;
-    // line 0 is one cycle late
-    if (r.line == r.compareLine()) r.trigger(r.line_start + @intFromBool(r.line == 0));
 }
 
 /// Double height: a row ends every other line.
@@ -149,6 +153,7 @@ fn setHeight(r: *Raster, double: u8, now: u64) void {
 
 fn schedule(r: *Raster, now: u64) void {
     r.next = r.line_start + r.line_cycles;
+    if (r.stage == .compare) r.next = r.line_start + 1;
     if (r.badLine() and now < r.line_start + steal_until) r.next = r.line_start + steal_from;
     // with sprites, every read has to look
     if (r.sprites | r.regs[0x15] != 0) r.next = now;
@@ -219,7 +224,7 @@ pub fn write(r: *Raster, reg: u6, value: u8, now: u64) void {
         0x11, 0x12 => {
             if (r.line == first_bad_line and r.regs[0x11] & 0x10 != 0) r.den = true;
             // the comparison never stops: setting it to the current line triggers, too
-            if (r.compareLine() != compare and r.compareLine() == r.line) r.trigger(now);
+            if (r.compareLine() != compare and r.compareLine() == r.visibleLine(now)) r.trigger(now);
             r.schedule(now);
         },
         0x15 => r.schedule(now),

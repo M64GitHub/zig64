@@ -360,6 +360,20 @@ test "so does one by a read-modify-write instruction" {
     try testing.expectEqual(@as(usize, 1), s.writes.items.len);
 }
 
+test "the raster comparison of line 0 is one cycle late" {
+    var raster = C64.Raster.init(.pal, 1000);
+    raster.write(0x1A, 1, 1000);
+    const line_0 = raster.line_start + (312 - 8) * 63;
+    raster.sync(line_0);
+    try testing.expectEqual(@as(u8, 0x37), raster.read(0x12, line_0)); // still line 311
+    try testing.expectEqual(@as(u8, 0x70), raster.read(0x19, line_0));
+    raster.write(0x19, 0xFF, line_0); // too early to acknowledge anything
+    try testing.expectEqual(line_0 + 1, raster.next);
+    raster.sync(line_0 + 1);
+    try testing.expectEqual(@as(?u64, line_0 + 1), raster.irq.since);
+    try testing.expectEqual(@as(u8, 0), raster.read(0x12, line_0 + 1));
+}
+
 test "raster interrupts come once per frame in their line" {
     const s = try Setup.init(.pal);
     defer s.deinit();
